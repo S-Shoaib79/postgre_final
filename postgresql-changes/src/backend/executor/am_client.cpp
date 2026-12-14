@@ -15,6 +15,7 @@
  *	path.users = /api/v1/users            POST a user
  *	path.roles = /api/v1/roles            POST the role-asset matrix
  *	path.user_assets = /api/v1/users/{username}/assets   GET at login
+ *	path.user_role = /api/v1/users/{username}/role       PUT a changed role
  *
  * The real AM (asset-access-service.jar) takes the matrix and new tenants
  * only from its platform admin, through its admin API.  Setting admin_user
@@ -441,7 +442,7 @@ _PGS_AmClient_Call(const char *endpoint, const char *username, long long tenant_
 	{
 		Config		cfg = _PGS_read_config();
 		std::string ep = endpoint ? endpoint : "";
-		std::string method = ep == "user_assets" ? "GET" : "POST";
+		std::string method = ep == "user_assets" ? "GET" : ep == "user_role" ? "PUT" : "POST";
 		std::string path;
 		std::string url = _PGS_setting(cfg, "url", "");
 		std::string api_key;
@@ -462,7 +463,7 @@ _PGS_AmClient_Call(const char *endpoint, const char *username, long long tenant_
 		else if (ep == "roles")
 			path = _PGS_setting(cfg, "path.roles",
 								admin ? "/api/admin/role-asset-map" : "/api/v1/roles");
-		else if (ep == "user_assets")
+		else if (ep == "user_assets" || ep == "user_role")
 		{
 			size_t		at;
 
@@ -478,11 +479,14 @@ _PGS_AmClient_Call(const char *endpoint, const char *username, long long tenant_
 				snprintf(errbuf, errbuflen, "\"%s\" is not a valid username for AM", user.c_str());
 				return -1;
 			}
-			path = _PGS_setting(cfg, "path.user_assets", "/api/v1/users/{username}/assets");
+			path = ep == "user_role" ?
+				_PGS_setting(cfg, "path.user_role", "/api/v1/users/{username}/role") :
+				_PGS_setting(cfg, "path.user_assets", "/api/v1/users/{username}/assets");
 			at = path.find("{username}");
 			if (at != std::string::npos)
 				path.replace(at, 10, _PGS_url_encode(user));
-			body = nullptr;
+			if (ep == "user_assets")
+				body = nullptr;
 		}
 		else
 		{

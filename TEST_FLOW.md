@@ -7,8 +7,8 @@ one block at a time, in order. The flow itself is described in `README.md`.
 |---|---|---|
 | PostgreSQL (`erms`) | `localhost:5432` | Tables, login hook, OAuth sessions (`oauth_tokens`) |
 | am_keys (inside PostgreSQL) | `http://127.0.0.1:7001/api/am/keys` | Receives the keys from the jar and stores them only for a live session |
-| AM (`asset-access-service.jar`) | `http://127.0.0.1:8080` | Checks the password, then delivers the keys to am_keys |
-| Login app (`login_server.py`) | `http://127.0.0.1:7000` | Login page + OAuth 2.0 (token, refresh, introspect, revoke) |
+| AM (`asset-access-service.jar`) | `http://127.0.0.1:8080` | Delivers the keys to am_keys at each login |
+| Login app (`login_server.py`) | `http://127.0.0.1:7000` | Creates users, keeps and checks the passwords (`oauth.db`); login page + OAuth 2.0 |
 
 Test users: password `<First name>-pass-1`, for example `hana.kim` / `Hana-pass-1` (tenant
 `ACME`), `alice.sharma` / `Alice-pass-1` (ACME), `greg.walsh` / `Greg-pass-1` (`GLOBEX`).
@@ -103,7 +103,7 @@ powershell -ExecutionPolicy Bypass -File D:\postgres-dev\merged\setup_merged_jar
 | `3. API keys for the tenants` | `key created ...` or `key already in am_client.conf` for 1001 and 1002 |
 | `4. 03_tenant_data.sql, the rest` | users sent to the jar |
 | `4b. 05_oauth.sql` | OAuth tables created |
-| `5. Test passwords in the jar` | one line per user, e.g. `hana.kim (tenant 1001): Hana-pass-1` |
+| `5. Test passwords in the OAuth server and the jar` | one line per user, e.g. `ACME / hana.kim: Hana-pass-1` |
 | `Done.` | |
 
 On a re-run, WARNINGs with `409` (`MAP_ALREADY_LOADED`, `TENANT_EXISTS`, `USER_EXISTS`) are
@@ -162,7 +162,7 @@ show `8097` (the stub) or `oauth_tokens is missing`.
 4. Sign in again with password `wrong-pass-1`.
 
 **Expect:**
-- The page says `Wrong tenant, username or password.`
+- The page says `Wrong tenant, username or password.` The jar is not asked.
 - `login_status` stays 0, and no keys are stored.
 
 ## 6. Automated token test
@@ -228,10 +228,12 @@ try { Invoke-RestMethod -Method Post "$S/oauth/token" -Body @{grant_type='passwo
 **Expect:** `{"error": "invalid_grant", "error_description": "Wrong tenant, username or password."}`
 
 ```powershell
-# user still PENDING_FIRST_LOGIN
+# wrong temporary password of a user still PENDING_FIRST_LOGIN (the right one is Bob-temp-1)
 try { Invoke-RestMethod -Method Post "$S/oauth/token" -Body @{grant_type='password'; tenant='ACME'; username='bob.lee'; password='Bob-pass-1'} } catch { $_.ErrorDetails.Message }
 ```
-**Expect:** `invalid_grant`, `This account or its tenant is not active.` The jar is not called.
+**Expect:** `invalid_grant`, `Wrong tenant, username or password.` The jar is not called. With
+`Bob-temp-1` the answer is `password_change_required`; the whole first login is tested by
+`python D:\postgres-dev\login-server\test_first_login.py`.
 
 ```powershell
 # a key push for a session that does not exist
@@ -249,7 +251,7 @@ try { Invoke-RestMethod -Method Post http://127.0.0.1:7001/api/am/keys -Headers 
 ```
 **Expect:** `INVALID_SECRET`.
 
-Note: the jar blocks a user for 15 minutes after 5 failed logins (`Too many failed sign-ins`).
+Note: the login app blocks a user for 15 minutes after 5 wrong passwords (`Too many failed sign-ins`).
 Don't run the wrong-password check more than 4 times in a row for the same user.
 
 ## 9. Stop
@@ -260,4 +262,3 @@ powershell -ExecutionPolicy Bypass -File D:\postgres-dev\login-server\stop.ps1 -
 Then press Ctrl+C in the jar's window.
 
 **Expect:** `port 7000: stopped (python, PID ...)`, then `Done.`, and PostgreSQL stopped.
-

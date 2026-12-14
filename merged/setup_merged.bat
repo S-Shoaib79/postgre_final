@@ -20,6 +20,7 @@ for %%f in (01_schema.sql 02_metadata.sql 03_tenant_data.sql 05_oauth.sql) do (
         exit /b 1
     )
 )
+python "%~dp0..\login-server\manage_users.py" test-users
 echo.
 echo Database erms is ready. Connect with:  "%PGBIN%\psql.exe" -U postgres -d erms
 endlocal

@@ -5,6 +5,8 @@ As of 2026-11-20. Every code point is `file:line` in `D:\postgres-dev`. Line num
 ## 1. Status
 
 - **Done and applied:** `oauth_tokens` table and session functions (`merged\05_oauth.sql`) are in the `erms` database.
+- **Changed since this was written:** passwords are now kept and checked in the OAuth server, not by
+  the AM. Where this document says the AM checks the password, read `FIRST_LOGIN_FLOW.md` instead.
 - **Done:** `login-server\login_server.py` is an OAuth 2.0 server (token, refresh, introspect, revoke, userinfo, metadata). Tested on a spare port: 20 of 22 checks pass.
 - **Built, not yet loaded:** the new `am_keys.dll` (refuses keys without a live session) is in `build\am_keys\`. PostgreSQL still runs the old one from `install\lib\`, so the 2 `am_keys` checks fail until PostgreSQL is restarted with it.
 - **Right now:** PostgreSQL and its keys endpoint (port 7001) are running; the login app (7000) and AM stub (8097) are stopped.

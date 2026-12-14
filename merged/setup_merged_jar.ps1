@@ -108,26 +108,10 @@ Invoke-Psql @('-d', 'erms') (($lines[($end + 1)..($lines.Count - 1)]) -join "`n"
 Write-Host "4b. 05_oauth.sql (oauth_tokens and the session functions for the login app)"
 Invoke-Psql @('-d', 'erms', '-f', "$Here\05_oauth.sql")
 
-# PostgreSQL registers each user in the jar with a random password nobody knows
-# (user_password = random). For the login flow, give every test user a known one:
-# <First name>-pass-1, e.g. hana.kim -> Hana-pass-1 (PUT /api/v1/users/{u}/password).
-Write-Host "5. Test passwords in the jar (<First name>-pass-1, e.g. hana.kim -> Hana-pass-1)"
-$cfg = Read-Conf
-$users = & "$PgBin\psql.exe" -X -At -U postgres -d erms -c "SELECT tenant_id || '|' || username FROM user_accounts ORDER BY tenant_id, username"
-foreach ($row in $users) {
-    $id, $name = $row -split '\|'
-    $key = $cfg["api_key.$id"]
-    if (-not $key) { Write-Host "   $name (tenant $id): no api_key.$id in am_client.conf, skipped" -ForegroundColor Yellow; continue }
-    $first = ($name -split '\.')[0]
-    $password = $first.Substring(0, 1).ToUpper() + $first.Substring(1) + '-pass-1'
-    try {
-        $null = Invoke-RestMethod -Method Put -Uri "$Url/api/v1/users/$name/password" -Headers @{ 'X-Api-Key' = $key } `
-            -ContentType 'application/json; charset=utf-8' -Body (@{ password = $password } | ConvertTo-Json)
-        Write-Host "   $name (tenant $id): $password"
-    } catch {
-        Write-Host "   $name (tenant $id): could not set the password ($($_.Exception.Message))" -ForegroundColor Yellow
-    }
-}
+# The passwords are the OAuth server's: it stores them and sends them to the jar.
+Write-Host "5. Test passwords in the OAuth server and the jar (<First name>-pass-1; bob.lee: Bob-temp-1, first login)"
+python (Join-Path (Split-Path $Here -Parent) 'login-server\manage_users.py') test-users
+if ($LASTEXITCODE -ne 0) { throw 'manage_users.py test-users failed' }
 
 Write-Host ""
 Write-Host "Done. PostgreSQL's warnings about AM, if any, are in D:\postgres-dev\data\server.log."

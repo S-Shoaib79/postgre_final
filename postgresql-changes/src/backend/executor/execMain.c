@@ -1799,15 +1799,31 @@ _PGS_Discreet_GetScanTypeFromTag(NodeTag tag)
  *
  * am_keys stores each value of a protected column (protected_type_catalog,
  * A01-A04) as base64(IV || AES-256-CBC ciphertext) under the tenant's key
- * for its type.  When a result row leaves for the client, every output
- * column that comes straight from such a column and holds ciphertext is
- * decrypted with a key from user_asset_map (so only while a user of that
- * tenant with that type is signed in), and the log shows the encrypted and
- * the decrypted value.  With erms.tenant_id set only that tenant's keys are
- * tried.  Without a key the client gets the ciphertext.  Keys are never
- * logged.  SQL inside the server (SPI) reads the stored ciphertext.
+ * for its type.  When a result row leaves for the client, a protected value
+ * is sent either as plaintext or as NOT ALLOWED, never as ciphertext:
+ *
+ *	- The reader's role must have can_select on the type in
+ *	  role_protected_type_permissions: the database role erms_hr_manager is
+ *	  the ERMS role HR_MANAGER, and so on.  Any other role has no permission.
+ *	  A superuser is no ERMS role and skips this check only.
+ *	- A key from user_asset_map must open the value, so a user of that tenant
+ *	  with that type must be signed in.  With erms.tenant_id set only that
+ *	  tenant's keys are tried; an ERMS role must have it set.
+ *
+ * A value not encrypted yet (no key was ever pushed for its tenant) needs the
+ * same permission and some key of its type.  A computed value (max(ssn),
+ * ssn::text, UNION) that is still whole ciphertext is treated the same way,
+ * with the protected columns of the tables the query reads.  NULL stays NULL.
+ *
+ * The server log shows the encrypted and the decrypted value, never keys; it
+ * is LOG_SERVER_ONLY, so client_min_messages cannot bring it to the client.
+ * SQL inside the server (SPI, SQL functions) reads the stored ciphertext, so
+ * it can never write NOT ALLOWED back.  COPY table TO (pg_dump) does not use
+ * the executor and keeps the ciphertext, as a backup must.
  * ----------------------------------------------------------------
  */
+
+#define ERMS_NOT_ALLOWED "NOT ALLOWED"
 
 /* base64 of 32 or 48 bytes, the form am_keys writes (44 or 64 characters) */
 static bool
@@ -1868,52 +1884,67 @@ _PGS_Erms_DecryptWith(const char *ct_b64, const char *key_b64)
 }
 
 /*
- * The keys that may open a value of relid.attno: *type_id is set if the
- * column is a protected one, and the list holds the asset keys (base64) of
- * that type in user_asset_map, of the erms.tenant_id tenant if it is set.
- * Read as the bootstrap superuser: the reading role has no access to
- * user_asset_map.
+ * The keys that may open a value of relid.attno (attno 0: of any protected
+ * column of relid) for the current user.  *type_id is set if the column is a
+ * protected one, and *permitted if the user's role may select that type; the
+ * list holds the asset keys (base64) of the permitted types in
+ * user_asset_map, of the erms.tenant_id tenant if it is set.  Read as the
+ * bootstrap superuser, with a safe search_path: the reading role has no
+ * access to user_asset_map.
  */
 static List *
-_PGS_Erms_KeysFor(Oid relid, AttrNumber attno, char **type_id)
+_PGS_Erms_KeysFor(Oid relid, AttrNumber attno, char **type_id, bool *permitted)
 {
 	Oid			nsp = get_rel_namespace(relid);
 	char	   *relname = get_rel_name(relid);
-	char	   *attname = get_attname(relid, attno, true);
+	char	   *attname = attno == 0 ? "" : get_attname(relid, attno, true);
+	const char *reader = superuser() ? "" : GetUserNameFromId(GetUserId(), false);
 	const char *tenant = GetConfigOption("erms.tenant_id", true, false);
 	MemoryContext caller = CurrentMemoryContext;
-	Oid			argtypes[3] = {TEXTOID, TEXTOID, TEXTOID};
-	Datum		values[3];
+	Oid			argtypes[4] = {TEXTOID, TEXTOID, TEXTOID, TEXTOID};
+	Datum		values[4];
 	Oid			save_userid;
 	int			save_sec;
+	int			save_nestlevel;
 	List	   *volatile keys = NIL;
 	char	   *nspname;
 	char	   *sql;
 
 	*type_id = NULL;
+	*permitted = false;
 	if (relname == NULL || attname == NULL ||
 		!OidIsValid(get_relname_relid("user_asset_map", nsp)) ||
-		!OidIsValid(get_relname_relid("protected_type_catalog", nsp)))
+		!OidIsValid(get_relname_relid("protected_type_catalog", nsp)) ||
+		!OidIsValid(get_relname_relid("role_protected_type_permissions", nsp)))
 		return NIL;
 
 	nspname = (char *) quote_identifier(get_namespace_name(nsp));
-	sql = psprintf("SELECT c.type_id, k.asset_key FROM %s.protected_type_catalog c"
+	sql = psprintf("SELECT c.type_id, k.asset_key, c.permitted FROM"
+				   " (SELECT t.*, ($4 = '' OR EXISTS (SELECT 1"
+				   "    FROM %s.role_protected_type_permissions p"
+				   "    JOIN %s.roles r ON r.role_id = p.role_id"
+				   "    WHERE p.type_id = t.type_id AND p.can_select"
+				   "    AND 'erms_' || lower(r.role_name) = $4)) AS permitted"
+				   "  FROM %s.protected_type_catalog t) c"
 				   " LEFT JOIN %s.user_asset_map k ON k.type_id = c.type_id"
-				   "  AND k.asset_key IS NOT NULL"
-				   "  AND ($3 = '' OR k.tenant_id::text = $3)"
-				   " WHERE c.table_name = $1 AND c.column_name = $2",
-				   nspname, nspname);
+				   "  AND k.asset_key IS NOT NULL AND c.permitted"
+				   "  AND (k.tenant_id::text = $3 OR ($3 = '' AND $4 = ''))"
+				   " WHERE c.table_name = $1 AND ($2 = '' OR c.column_name = $2)",
+				   nspname, nspname, nspname, nspname);
 	values[0] = CStringGetTextDatum(relname);
 	values[1] = CStringGetTextDatum(attname);
 	values[2] = CStringGetTextDatum(tenant != NULL ? tenant : "");
+	values[3] = CStringGetTextDatum(reader);
 
 	GetUserIdAndSecContext(&save_userid, &save_sec);
 	SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID,
 						   save_sec | SECURITY_LOCAL_USERID_CHANGE);
+	save_nestlevel = NewGUCNestLevel();
+	RestrictSearchPath();
 	PG_TRY();
 	{
 		SPI_connect();
-		SPI_execute_with_args(sql, 3, argtypes, values, NULL, true, 0);
+		SPI_execute_with_args(sql, 4, argtypes, values, NULL, true, 0);
 		for (uint64 r = 0; r < SPI_processed; r++)
 		{
 			char	   *t = SPI_getvalue(SPI_tuptable->vals[r], SPI_tuptable->tupdesc, 1);
@@ -1922,6 +1953,8 @@ _PGS_Erms_KeysFor(Oid relid, AttrNumber attno, char **type_id)
 
 			if (*type_id == NULL)
 				*type_id = pstrdup(t);
+			if (SPI_getvalue(SPI_tuptable->vals[r], SPI_tuptable->tupdesc, 3)[0] == 't')
+				*permitted = true;
 			if (k != NULL)
 				keys = lappend(keys, pstrdup(k));
 			MemoryContextSwitchTo(spicxt);
@@ -1930,6 +1963,7 @@ _PGS_Erms_KeysFor(Oid relid, AttrNumber attno, char **type_id)
 	}
 	PG_FINALLY();
 	{
+		AtEOXact_GUC(false, save_nestlevel);
 		SetUserIdAndSecContext(save_userid, save_sec);
 	}
 	PG_END_TRY();
@@ -1937,11 +1971,14 @@ _PGS_Erms_KeysFor(Oid relid, AttrNumber attno, char **type_id)
 }
 
 /*
- * Called for each row ExecutePlan sends.  Replaces the protected ciphertext
- * columns with their plaintext and logs both.
+ * Called for each row ExecutePlan sends.  Returns the row to send: slot, or
+ * *out_slot (made on first use) with each protected value replaced by its
+ * plaintext or NOT ALLOWED.  slot itself is never changed: it belongs to the
+ * plan, and nodes such as Unique compare the next row with it.
  */
-static void
-_PGS_Erms_DecryptRow(QueryDesc *queryDesc, TupleTableSlot *slot, uint64 row_num)
+static TupleTableSlot *
+_PGS_Erms_DecryptRow(QueryDesc *queryDesc, TupleTableSlot *slot,
+					 TupleTableSlot **out_slot, uint64 row_num)
 {
 	PlannedStmt *stmt = queryDesc != NULL ? queryDesc->plannedstmt : NULL;
 	TupleDesc	tupdesc = slot->tts_tupleDescriptor;
@@ -1949,12 +1986,13 @@ _PGS_Erms_DecryptRow(QueryDesc *queryDesc, TupleTableSlot *slot, uint64 row_num)
 	MemoryContext oldcxt;
 	Datum	   *values;
 	StringInfoData buf;
-	int			ndecrypted = 0;
+	int			nreplaced = 0;
+	bool		to_function;
 	ListCell   *lc;
 
 	if (stmt == NULL || stmt->planTree == NULL || queryDesc->dest == NULL ||
 		queryDesc->estate == NULL || _PGS_SPI_is_connected())
-		return;
+		return slot;
 
 	/* Only rows leaving for the client (as in _PGS_Discreet_R1_Unshift) */
 	switch (queryDesc->dest->mydest)
@@ -1967,8 +2005,11 @@ _PGS_Erms_DecryptRow(QueryDesc *queryDesc, TupleTableSlot *slot, uint64 row_num)
 		case DestSQLFunction:
 			break;
 		default:
-			return;
+			return slot;
 	}
+
+	/* A SQL function may write its result to a table: never hand it NOT ALLOWED */
+	to_function = queryDesc->dest->mydest == DestSQLFunction;
 
 	oldcxt = MemoryContextSwitchTo(GetPerTupleMemoryContext(queryDesc->estate));
 	slot_getallattrs(slot);
@@ -1982,70 +2023,100 @@ _PGS_Erms_DecryptRow(QueryDesc *queryDesc, TupleTableSlot *slot, uint64 row_num)
 		int			i = tle->resno - 1;
 		Form_pg_attribute attr;
 		char	   *stored;
-		char	   *type_id;
+		char	   *type_id = NULL;
 		char	   *plain = NULL;
-		List	   *keys;
+		const char *source;
+		bool		encrypted;
+		bool		permitted = false;
+		List	   *keys = NIL;
 		ListCell   *kc;
 
-		if (tle->resjunk || i < 0 || i >= natts || slot->tts_isnull[i] ||
-			!OidIsValid(tle->resorigtbl) || tle->resorigcol <= 0)
+		if (tle->resjunk || i < 0 || i >= natts || slot->tts_isnull[i])
 			continue;
 		attr = TupleDescAttr(tupdesc, i);
 		if (attr->atttypid != VARCHAROID && attr->atttypid != TEXTOID)
 			continue;
 		stored = TextDatumGetCString(values[i]);
-		if (!_PGS_Erms_LooksEncrypted(stored))
-			continue;
-		keys = _PGS_Erms_KeysFor(tle->resorigtbl, tle->resorigcol, &type_id);
+		encrypted = _PGS_Erms_LooksEncrypted(stored);
+		if (OidIsValid(tle->resorigtbl) && tle->resorigcol > 0)
+		{
+			source = get_rel_name(tle->resorigtbl);
+			keys = _PGS_Erms_KeysFor(tle->resorigtbl, tle->resorigcol, &type_id, &permitted);
+		}
+		else if (encrypted)
+		{
+			ListCell   *rc;
+
+			/* Computed: any protected column of the tables the query reads */
+			source = "(computed)";
+			foreach(rc, stmt->rtable)
+			{
+				RangeTblEntry *rte = lfirst_node(RangeTblEntry, rc);
+				char	   *t;
+				bool		p;
+
+				if (rte->rtekind != RTE_RELATION)
+					continue;
+				keys = list_concat(keys, _PGS_Erms_KeysFor(rte->relid, 0, &t, &p));
+				if (t != NULL)
+					type_id = t;
+				permitted |= p;
+			}
+		}
 		if (type_id == NULL)
 			continue;			/* not a protected column */
 
-		foreach(kc, keys)
+		if (encrypted)
 		{
-			plain = _PGS_Erms_DecryptWith(stored, (char *) lfirst(kc));
-			if (plain != NULL)
-				break;
+			foreach(kc, keys)
+			{
+				plain = _PGS_Erms_DecryptWith(stored, (char *) lfirst(kc));
+				if (plain != NULL)
+					break;
+			}
 		}
+		else if (keys != NIL)
+			plain = stored;		/* not encrypted yet, and the reader may see it */
 		foreach(kc, keys)
 			explicit_bzero(lfirst(kc), strlen((char *) lfirst(kc)));
 
+		if (plain == stored)
+			continue;
 		if (plain != NULL)
 		{
 			appendStringInfo(&buf, " | %s.%s (%s): encrypted %s -> decrypted %s",
-							 get_rel_name(tle->resorigtbl), NameStr(attr->attname),
+							 source, NameStr(attr->attname),
 							 type_id, stored, plain);
 			values[i] = CStringGetTextDatum(plain);
-			ndecrypted++;
+			nreplaced++;
 		}
-		else
-			appendStringInfo(&buf, " | %s.%s (%s): encrypted %s -> not decrypted (no key: no signed-in user of this tenant has %s)",
-							 get_rel_name(tle->resorigtbl), NameStr(attr->attname),
-							 type_id, stored, type_id);
-	}
-
-	if (ndecrypted > 0)
-	{
-		bool	   *nulls = palloc_array(bool, natts);
-
-		/* Store the row as a new virtual tuple, as _PGS_Discreet_R1_Unshift does */
-		memcpy(nulls, slot->tts_isnull, sizeof(*nulls) * natts);
-		for (int i = 0; i < natts; i++)
+		else if (!to_function)
 		{
-			CompactAttribute *cattr = TupleDescCompactAttr(tupdesc, i);
-
-			if (!nulls[i] && !cattr->attbyval)
-				values[i] = datumCopy(values[i], cattr->attbyval, cattr->attlen);
+			appendStringInfo(&buf, " | %s.%s (%s): %s -> " ERMS_NOT_ALLOWED " (%s)",
+							 source, NameStr(attr->attname), type_id,
+							 encrypted ? stored : "not encrypted yet",
+							 permitted ? "no key: no signed-in user of this tenant has this type" :
+							 "the role has no permission to select this type");
+			values[i] = CStringGetTextDatum(ERMS_NOT_ALLOWED);
+			nreplaced++;
 		}
-		ExecClearTuple(slot);
-		memcpy(slot->tts_values, values, sizeof(*values) * natts);
-		memcpy(slot->tts_isnull, nulls, sizeof(*nulls) * natts);
-		ExecStoreVirtualTuple(slot);
-		ExecMaterializeSlot(slot);
 	}
-	if (buf.len > 0)
-		elog(LOG, "[ERMS_DECRYPT] READ row %llu%s", (unsigned long long) row_num, buf.data);
 
 	MemoryContextSwitchTo(oldcxt);
+	if (nreplaced > 0)
+	{
+		/* The new values live in the per-tuple context, the others in slot */
+		if (*out_slot == NULL)
+			*out_slot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
+		ExecClearTuple(*out_slot);
+		memcpy((*out_slot)->tts_values, values, sizeof(*values) * natts);
+		memcpy((*out_slot)->tts_isnull, slot->tts_isnull, sizeof(bool) * natts);
+		ExecStoreVirtualTuple(*out_slot);
+		slot = *out_slot;
+	}
+	if (buf.len > 0)
+		elog(LOG_SERVER_ONLY, "[ERMS_DECRYPT] READ row %llu%s", (unsigned long long) row_num, buf.data);
+	return slot;
 }
 
 /* 3. Main Interception Function */
@@ -2232,6 +2303,7 @@ ExecutePlan(QueryDesc *queryDesc,
 	PlanState  *planstate = queryDesc->planstate;
 	bool		use_parallel_mode;
 	TupleTableSlot *slot;
+	TupleTableSlot *erms_slot = NULL;	/* row with protected values replaced */
 	uint64		current_tuple_count;
 
 	/*
@@ -2307,9 +2379,9 @@ ExecutePlan(QueryDesc *queryDesc,
 			}
 			*/
 
-			/* ERMS: decrypt the protected columns (A01-A04) for the client, log both values */
+			/* ERMS: protected columns (A01-A04) go out as plaintext or NOT ALLOWED */
 			if (slot && !TupIsNull(slot))
-				_PGS_Erms_DecryptRow(queryDesc, slot, current_tuple_count + 1);
+				slot = _PGS_Erms_DecryptRow(queryDesc, slot, &erms_slot, current_tuple_count + 1);
 
 			/* Discreet R1: return integer columns -10, as the client wrote them */
 			/* Disabled (integer shift off): _PGS_Discreet_R1_Unshift(queryDesc, slot, current_tuple_count + 1); */
@@ -2350,6 +2422,9 @@ ExecutePlan(QueryDesc *queryDesc,
 
 	if (use_parallel_mode)
 		ExitParallelMode();
+
+	if (erms_slot != NULL)
+		ExecDropSingleTupleTableSlot(erms_slot);
 }
 
 
@@ -3841,6 +3916,8 @@ EvalPlanQualEnd(EPQState *epqstate)
  *	                                 asset_key = the 32-byte key AM returns
  *	UPDATE ... SET login_status = 0, or an account that is not ACTIVE
  *	                                 logout: the user's asset keys are removed
+ *	UPDATE employees SET role_id     queues the user's new role for AM; keys the
+ *	                                 new role does not grant are removed at once
  *	UPDATE tenants SET status        a DISABLED tenant: every key of its users
  *	                                 is removed
  *	role / protected-type tables changed
@@ -3873,7 +3950,8 @@ typedef struct RscEvent
 typedef struct RscSend
 {
 	int			nestlevel;
-	const char *endpoint;		/* "tenants", "users" or "roles" */
+	const char *endpoint;		/* "tenants", "users", "user_role" or "roles" */
+	char	   *username;		/* "user_role": in the path; else NULL */
 	int64		tenant_id;		/* picks the API key; 0 = default key */
 	char	   *body;
 } RscSend;
@@ -3965,7 +4043,8 @@ _PGS_rsc_value(int col)
 
 /* Queue a call to AM for commit */
 static void
-_PGS_rsc_queue_send(const char *endpoint, int64 tenant_id, const char *body)
+_PGS_rsc_queue_send(const char *endpoint, const char *username, int64 tenant_id,
+					const char *body)
 {
 	MemoryContext oldcxt = MemoryContextSwitchTo(TopTransactionContext);
 	RscSend    *s;
@@ -3989,6 +4068,7 @@ _PGS_rsc_queue_send(const char *endpoint, int64 tenant_id, const char *body)
 	s = palloc(sizeof(RscSend));
 	s->nestlevel = GetCurrentTransactionNestLevel();
 	s->endpoint = endpoint;
+	s->username = username != NULL ? pstrdup(username) : NULL;
 	s->tenant_id = tenant_id;
 	s->body = pstrdup(body);
 	pending_sends = lappend(pending_sends, s);
@@ -4126,7 +4206,7 @@ _PGS_rsc_tenant_created(const char *q, int64 tenant_id)
 						  "FROM %s.tenants WHERE tenant_id = $1", q),
 				 tenant_id, NULL) == 0)
 		return;					/* not inserted after all (ON CONFLICT) */
-	_PGS_rsc_queue_send("tenants", tenant_id, _PGS_rsc_value(1));
+	_PGS_rsc_queue_send("tenants", NULL, tenant_id, _PGS_rsc_value(1));
 }
 
 /* A tenant set to DISABLED: none of its users keeps an asset key */
@@ -4147,10 +4227,25 @@ _PGS_rsc_tenant_status(const char *q, int64 tenant_id)
 					(long long) tenant_id, (unsigned long long) n)));
 }
 
+/*
+ * A new user in the shape of AM's POST /api/v1/users: username, role (the
+ * role name of the user's employee row, which says what the user may use)
+ * and displayName.
+ *
+ * Users are normally created by the OAuth server (login-server), which keeps
+ * the passwords and registers the user in AM itself; it sets
+ * erms.user_from_oauth = on in its transaction and nothing is sent here.  A
+ * user inserted with plain SQL is sent with the password am_client.conf's
+ * user_password says (random): PostgreSQL never has a user's password.
+ */
 static void
 _PGS_rsc_user_created(const char *q, int64 user_id)
 {
 	int64		tenant_id;
+	const char *from_oauth = GetConfigOption("erms.user_from_oauth", true, false);
+
+	if (from_oauth != NULL && strcmp(from_oauth, "on") == 0)
+		return;
 
 	if (_PGS_rsc_exec(psprintf("SELECT json_build_object("
 						  "'username', u.username, 'role', r.role_name,"
@@ -4164,7 +4259,7 @@ _PGS_rsc_user_created(const char *q, int64 user_id)
 				 user_id, NULL) == 0)
 		return;
 	tenant_id = pg_strtoint64(_PGS_rsc_value(2));
-	_PGS_rsc_queue_send("users", tenant_id, _PGS_rsc_value(1));
+	_PGS_rsc_queue_send("users", NULL, tenant_id, _PGS_rsc_value(1));
 
 	/*
 	 * AM only knows the user after commit, so a user created already logged
@@ -4214,6 +4309,40 @@ _PGS_rsc_user_status(const char *q, int64 user_id)
 }
 
 /*
+ * An employee's role changed: AM gets the user's new role (PUT
+ * /api/v1/users/{username}/role).  A logged-in user loses the keys of types
+ * the new role does not grant now, not at logout; keys of types it adds come
+ * with the next login.
+ */
+static void
+_PGS_rsc_role_changed(const char *q, int64 employee_id)
+{
+	int64		user_id;
+	uint64		n;
+
+	if (_PGS_rsc_exec(psprintf("SELECT json_build_object('role', r.role_name)::text,"
+						  " u.tenant_id, u.username, u.user_id "
+						  "FROM %s.user_accounts u"
+						  " JOIN %s.employees e ON e.tenant_id = u.tenant_id"
+						  "  AND e.employee_id = u.employee_id"
+						  " JOIN %s.roles r ON r.role_id = e.role_id "
+						  "WHERE e.employee_id = $1", q, q, q),
+				 employee_id, NULL) == 0)
+		return;					/* an employee without a user account */
+	user_id = pg_strtoint64(_PGS_rsc_value(4));
+	_PGS_rsc_queue_send("user_role", _PGS_rsc_value(3),
+						pg_strtoint64(_PGS_rsc_value(2)), _PGS_rsc_value(1));
+
+	n = _PGS_rsc_exec(psprintf("DELETE FROM %s.user_asset_map k "
+						  "WHERE k.user_id = $1 AND k.type_id NOT IN ("
+						  "SELECT t.type_id FROM (" RSC_USER_TYPES ") t)",
+						  q, q, q, q, q), user_id, NULL);
+	ereport(LOG,
+			(errmsg("runtime security: user %lld has a new role: %llu asset types removed",
+					(long long) user_id, (unsigned long long) n)));
+}
+
+/*
  * The role / protected-type matrix in the shape of AM's role/asset map
  * (POST /api/admin/role-asset-map): each role name with the protected type
  * ids (A01 ...) it may use, [] for none.  The S/I/U/D permissions stay in
@@ -4231,7 +4360,7 @@ _PGS_rsc_matrix_changed(const char *q)
 					  " ORDER BY r.role_id), '{}')::text "
 					  "FROM %s.roles r",
 					  q, q, q), 0, NULL);
-	_PGS_rsc_queue_send("roles", 0, _PGS_rsc_value(1));
+	_PGS_rsc_queue_send("roles", NULL, 0, _PGS_rsc_value(1));
 }
 
 static void
@@ -4266,6 +4395,9 @@ _PGS_rsc_process(List *events)
 					break;
 				case RSC_TENANT_STATUS:
 					_PGS_rsc_tenant_status(q, ev->id);
+					break;
+				case RSC_ROLE_CHANGED:
+					_PGS_rsc_role_changed(q, ev->id);
 					break;
 			}
 		}
@@ -4326,7 +4458,7 @@ _PGS_rsc_send_all(void)
 		char		errbuf[256];
 		int			status;
 
-		status = _PGS_AmClient_Call(s->endpoint, NULL, s->tenant_id, s->body,
+		status = _PGS_AmClient_Call(s->endpoint, s->username, s->tenant_id, s->body,
 							   &response, errbuf, sizeof(errbuf));
 		if (status == 0)
 			ereport(LOG,

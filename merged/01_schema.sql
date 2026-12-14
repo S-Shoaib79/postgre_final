@@ -73,3 +73,6 @@ ALTER TABLE bank_accounts
   ALTER COLUMN account_number TYPE VARCHAR(64);
 
 COMMIT;
+
+-- Passwords are the OAuth server's: user_accounts holds none
+\ir oauth_passwords.sql

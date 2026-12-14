@@ -1,18 +1,30 @@
 """
-ERMS login app and OAuth 2.0 server for the ERMS database. It never receives or stores keys.
+ERMS login app and OAuth 2.0 server for the ERMS database. It creates the users, keeps their
+passwords and checks every sign-in (credentials.py, oauth.db). PostgreSQL has the user list but
+no passwords; the AM gets a copy of each password from here. It never receives or stores keys.
 
     python login_server.py            start (settings in config.json next to this file)
 
+Creating a user (POST /oauth/users, or the page /users), by a signed-in TENANT_ADMIN for their tenant
+  1. The temporary password is stored here: first login not done.
+  2. PostgreSQL gets the employee and the user_accounts row, PENDING_FIRST_LOGIN.
+  3. The AM gets the user: POST /api/v1/users {username, password, role, displayName}.
+
+First sign-in: the temporary password is checked here. The AM's login is NOT called; no session,
+no keys. The answer is a short-lived, single-use ticket and "choose a new password". The new one is
+checked against the rules, sent to the AM (PUT /api/v1/users/{u}/password and /role), stored here,
+and PostgreSQL gets status ACTIVE. If the AM fails nothing changes, and the user can try again.
+
 Sign-in (browser form at /, or POST /oauth/token grant_type=password for programs)
-  1. The user gives tenant (org_code), username and password.
-  2. The app finds the user in user_accounts, makes a new session id (token_id), takes the
-     tenant's API key from PostgreSQL's own am_client.conf (api_key.<TenantID>) and sends
-         POST {am_url}{am_login_path}   X-Api-Key: <tenant key>
-         {"username": ..., "password": ..., "requestId": <token_id = loginId>}
-     The AM answers OK or FAILURE only:  200  /  401 (no keys in the answer)
-  3. OK: in one transaction the session goes into oauth_tokens (only SHA-256 hashes of the
-     tokens are stored) and  UPDATE user_accounts SET login_status = 1  (the hook makes the
-     user_asset_map rows). FAILURE: the sign-in is refused.
+  1. The user gives tenant (org_code), username and password. They are checked HERE; a wrong
+     password ends it, and neither PostgreSQL nor the AM is asked.
+  2. The session goes into oauth_tokens (only SHA-256 hashes of the tokens are stored) and
+     UPDATE user_accounts SET login_status = 1  (the hook makes the user_asset_map rows).
+  3. The AM gets the user's current role (PostgreSQL's hook already sent it when it changed, unless
+     the AM was down), and is asked for the user's keys, with the tenant's API key from PostgreSQL's own
+     am_client.conf (api_key.<TenantID>):
+         POST {am_url}{am_login_path}   {"username", "password", "requestId": <token_id = loginId>}
+     If it does not know this password, it is sent the right one and asked once more.
   4. The AM sends the keys straight to PostgreSQL's keys endpoint (the am_keys background
      worker, http://127.0.0.1:7001/api/am/keys) with the same loginId. PostgreSQL stores them
      only if that loginId is a live session of that user.
@@ -22,6 +34,12 @@ Sign-in (browser form at /, or POST /oauth/token grant_type=password for program
 OAuth endpoints (tokens are opaque; sessions live in PostgreSQL, so they survive a restart)
   POST /oauth/token        RFC 6749  grant_type=password (tenant, username, password)
                                      grant_type=refresh_token (refresh_token); rotates both tokens
+                                     first sign-in: 400 password_change_required + a ticket
+  POST /oauth/first-login            first_login_ticket, new_password [, confirm_password]
+                                     -> the same answer as /oauth/token
+  POST /oauth/password     Bearer    current_password, new_password [, confirm_password]
+  POST /oauth/users        Bearer    (TENANT_ADMIN) username, first_name, last_name, role
+                                     [, department_id, temporary_password]
   POST /oauth/introspect   RFC 7662  token [, token_type_hint]  -> {"active": ...}
   POST /oauth/revoke       RFC 7009  token [, token_type_hint]  -> ends the whole session
   GET  /oauth/userinfo               Authorization: Bearer <access token>
@@ -37,6 +55,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import secrets
 import subprocess
 import threading
@@ -45,6 +64,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import credentials
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(HERE, "config.json")
@@ -60,6 +81,10 @@ DEFAULTS = {
     "clients": ["erms_web"],
     "scopes": ["read", "write"],
     "sweep_seconds": 30,
+    "oauth_db": "oauth.db",               # the password store, next to this file
+    "user_admin_roles": ["TENANT_ADMIN"], # who may create users (in their own tenant)
+    "first_login_ticket_seconds": 300,    # time to choose the new password
+    "password_min_length": 8,             # the AM needs 8 characters to 72 bytes
     "psql": r"D:\postgres-dev\install\bin\psql.exe",
     "db_host": "localhost",
     "db_port": 5432,
@@ -85,6 +110,7 @@ def load_config():
 
 
 CFG = load_config()
+STORE = credentials.Store(os.path.join(HERE, CFG["oauth_db"]))
 ISSUER = f"http://127.0.0.1:{CFG['port']}"
 lock = threading.Lock()
 events = []
@@ -109,16 +135,17 @@ class DbError(Exception):
 
 def psql(sql, **variables):
     """Runs SQL with psql variables (:'name' is a safely quoted literal). Returns the JSON of the
-    last line that starts with '{', or None."""
+    last line that starts with '{', or None. Never give it a password or a token."""
     cmd = [CFG["psql"], "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1",
            "-h", CFG["db_host"], "-p", str(CFG["db_port"]), "-U", CFG["db_user"], "-d", CFG["db_name"]]
     for k, v in variables.items():
         cmd += ["-v", f"{k}={v}"]
-    env = dict(os.environ)
+    env = dict(os.environ, PGCLIENTENCODING="UTF8")
     if CFG["db_password"]:
         env["PGPASSWORD"] = CFG["db_password"]
     try:
-        r = subprocess.run(cmd, input=sql, capture_output=True, text=True, timeout=30, env=env)
+        r = subprocess.run(cmd, input=sql, capture_output=True, encoding="utf-8", errors="replace",
+                           timeout=30, env=env)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise DbError(f"cannot run psql: {e}")
     if r.returncode != 0:
@@ -130,19 +157,58 @@ def psql(sql, **variables):
     return None
 
 
-def db_find_user(org_code, username):
-    return psql("""
+ROLE_OF = """(SELECT r.role_name FROM employees e JOIN roles r ON r.role_id = e.role_id
+   WHERE e.tenant_id = u.tenant_id AND e.employee_id = u.employee_id)"""
+
+
+def db_find_user(org_code, username):  #pp
+    return psql(f"""
 SELECT json_build_object('tenant_id', t.tenant_id, 'org_code', t.org_code, 'user_id', u.user_id,
-                         'username', u.username, 'user_status', u.status, 'tenant_status', t.status)
+                         'username', u.username, 'user_status', u.status, 'tenant_status', t.status,
+                         'role', {ROLE_OF}, 'display_name', (SELECT e.first_name || ' ' || e.last_name
+   FROM employees e WHERE e.tenant_id = u.tenant_id AND e.employee_id = u.employee_id))
 FROM user_accounts u JOIN tenants t ON t.tenant_id = u.tenant_id
 WHERE upper(t.org_code) = upper(:'org') AND u.username = :'uname';
 """, org=org_code, uname=username)
 
 
+def b64(text):
+    """SQL for any text, independent of the Windows code page and of quoting."""
+    return f"convert_from(decode('{base64.b64encode(text.encode()).decode()}', 'base64'), 'UTF8')"
+
+
+def db_set_status(user_id, pending):
+    """PostgreSQL's copy of the first-login state. A DISABLED account stays disabled."""
+    change = ("status = 'PENDING_FIRST_LOGIN', login_status = 0" if pending else
+              "status = 'ACTIVE', activated_on = coalesce(activated_on, now())")
+    psql(f"""
+UPDATE user_accounts SET must_change_password = {str(bool(pending)).lower()}, {change}
+ WHERE user_id = {int(user_id)} AND status <> 'DISABLED';
+""")
+
+
+def db_create_user(tenant_id, username, first_name, last_name, role, department_id):
+    """The employee and the user_accounts row (PENDING_FIRST_LOGIN). erms.user_from_oauth tells the
+    insert hook not to register the user in the AM: this server does that, with the password."""
+    department = int(department_id) if department_id else "NULL"
+    psql(f"""
+BEGIN;
+SET LOCAL erms.user_from_oauth = 'on';
+WITH e AS (
+  INSERT INTO employees (tenant_id, department_id, role_id, first_name, last_name)
+  SELECT {int(tenant_id)}, {department}, r.role_id, {b64(first_name)}, {b64(last_name)}
+    FROM roles r WHERE r.role_name = {b64(role)}
+  RETURNING tenant_id, employee_id)
+INSERT INTO user_accounts (tenant_id, employee_id, username)
+SELECT tenant_id, employee_id, {b64(username)} FROM e;
+COMMIT;
+""")
+
+
 # A session as JSON; used with  oauth_tokens t JOIN user_accounts u JOIN tenants tn
 SESSION_JSON = """json_build_object('token_id', t.token_id, 'user_id', u.user_id,
   'tenant_id', u.tenant_id, 'org_code', tn.org_code, 'username', u.username,
-  'client_id', t.client_id, 'scope', t.scope,
+  'client_id', t.client_id, 'scope', t.scope, 'role', """ + ROLE_OF + """,
   'exp', extract(epoch FROM t.access_expires_at)::bigint,
   'session_exp', extract(epoch FROM t.session_expires_at)::bigint,
   'iat', extract(epoch FROM coalesce(t.refreshed_at, t.created_at))::bigint)"""
@@ -152,7 +218,7 @@ LIVE = """t.revoked_at IS NULL AND u.status = 'ACTIVE' AND tn.status = 'ACTIVE'
   AND u.login_status = 1"""
 
 
-def db_create_session(user, token_id, access, refresh, client_id, scope):
+def db_create_session(user, token_id, access, refresh, client_id, scope):  #pp
     """The session row and login_status = 1, in one transaction."""
     session_life = CFG["refresh_token_lifetime_seconds"] if refresh else CFG["token_lifetime_seconds"]
     psql(f"""
@@ -270,9 +336,9 @@ def am_url():
     return (CFG["am_url"] or am_settings().get("url", "")).rstrip("/")
 
 
-def call_am_login(user, password, login_id):
-    """Asks the AM to check the password. Returns (ok, message, unreachable). The AM answers OK
-    or FAILURE; nothing else in its answer is used. Never logs the password."""
+def call_am_login(user, password, login_id):   #pp
+    """Asks the AM to send the user's keys to PostgreSQL. Returns (ok, message, unreachable); ok is
+    None if the AM does not know this password. Never logs the password."""
     url, key = am_url(), api_key_for(user["tenant_id"])
     if not url:
         return False, "AM address not set (am_url in config.json or url in am_client.conf).", True
@@ -303,7 +369,7 @@ def call_am_login(user, password, login_id):
     if ok:
         return True, "OK", False
     if status in (200, 201, 202, 401, 404):
-        return False, "Wrong tenant, username or password.", False
+        return None, "The AM does not accept this account.", True
     if status == 403:
         return False, "This account is blocked in the AM.", False
     if status == 429:
@@ -313,30 +379,123 @@ def call_am_login(user, password, login_id):
     return False, f"AM answered {status}.", True
 
 
+def am_call(method, path, tenant_id, body):
+    """One JSON call with the tenant's API key. Returns (status, message); status 0 = the AM
+    could not be reached or is not set up. Never logs the body (it can hold a password)."""
+    url, key = am_url(), api_key_for(tenant_id)
+    if not url:
+        return 0, "AM address not set (am_url in config.json or url in am_client.conf)."
+    if not key:
+        return 0, f"No API key for tenant {tenant_id} in am_client.conf."
+    req = urllib.request.Request(url + path, data=json.dumps(body).encode(), method=method,
+                                 headers={"X-Api-Key": key, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=CFG["am_timeout_seconds"]) as r:
+            status, raw = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read()
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        log(f"AM {method} {path} failed: cannot reach {url} ({e})")
+        return 0, f"Cannot reach the AM at {url}."
+    try:
+        doc = json.loads(raw or b"{}")
+    except ValueError:
+        doc = {}
+    log(f"AM {method} {path} (tenant {tenant_id}) -> {status}")
+    return status, str(doc.get("message") or "") if isinstance(doc, dict) else ""
+
+
+class AmError(Exception):
+    pass
+
+
+def am_set_role(user):
+    """Gives the AM the user's current role. Returns (status, message)."""
+    return am_call("PUT", "/api/v1/users/" + urllib.parse.quote(user["username"], safe="") + "/role",
+                   user["tenant_id"], {"role": user["role"]})
+
+
+def am_set_password(user, password, new_user=False):
+    """Gives the AM the user's password and current role, and registers the user if the AM does not
+    know them. Raises AmError. Safe to repeat."""
+    path = "/api/v1/users/" + urllib.parse.quote(user["username"], safe="")
+    register = ("POST", "/api/v1/users", user["tenant_id"],
+                {"username": user["username"], "password": password,
+                 "role": user["role"], "displayName": user["display_name"]})
+    status, msg = am_call(*register) if new_user else (409, "")
+    if status == 409:      # the AM has the user
+        status, msg = am_call("PUT", path + "/password", user["tenant_id"], {"password": password})
+        if status == 404:
+            status, msg = am_call(*register)
+        elif status in (200, 204):
+            status, msg = am_set_role(user)
+    if status not in (200, 201, 204):
+        raise AmError(msg or f"The AM answered {status}.")
+
+
 # ---------------------------------------------------------------- sign-in
+class PasswordChangeRequired(Exception):
+    """The temporary password was right: the user must now choose a new one."""
+    def __init__(self, ticket):
+        super().__init__("first sign-in: a new password is required")
+        self.ticket = ticket
+
+
 class OAuthError(Exception):
     def __init__(self, status, error, description):
         super().__init__(description)
         self.status, self.error, self.description = status, error, description
 
 
+FAILURES, WINDOW = 5, 900                # like the AM: 5 wrong passwords in 15 minutes
+failures = {}                            # (ORG, username) -> times of wrong passwords
+password_lock = threading.Lock()         # one password change or new user at a time
+
+
+def authenticate(org, username, password):
+    """Checks the password in this server's own store. Returns the credentials row."""
+    who, now = (org.upper(), username), time.time()
+    with lock:      # counted before the check, so parallel guesses cannot slip through
+        for k in [k for k, v in failures.items() if v[-1] < now - WINDOW]:
+            del failures[k]
+        recent = [t for t in failures.get(who, []) if t > now - WINDOW]
+        blocked = len(recent) >= FAILURES
+        if not blocked:
+            failures[who] = recent + [now]
+    if blocked:
+        raise OAuthError(400, "invalid_grant",
+                         "Too many failed sign-ins: wait a few minutes and try again.")
+    cred = STORE.check(org, username, password)
+    if not cred:
+        log(f"wrong password or unknown user: '{username}' in tenant '{org}' (AM not called)")
+        raise OAuthError(400, "invalid_grant", "Wrong tenant, username or password.")
+    with lock:
+        failures.pop(who, None)
+    return cred
+
+
 def sign_in(org, username, password, client_id, scope, with_refresh):
-    """Checks the user with the AM and opens a session. Returns (session, access, refresh)."""
+    """Checks the password here, opens a session and has the AM send the keys.
+    Returns (session, access, refresh)."""
     if not (org and username and password):
         raise OAuthError(400, "invalid_request", "tenant, username and password are required.")
+    cred = authenticate(org, username, password)
     try:
         user = db_find_user(org, username)
+        if not user or user["user_status"] == "DISABLED" or user["tenant_status"] != "ACTIVE":
+            log(f"sign-in refused: '{username}' in tenant '{org}' is not active in PostgreSQL")
+            raise OAuthError(400, "invalid_grant", "This account or its tenant is not active.")
+        if cred["must_change"]:
+            log(f"first sign-in of '{username}' (tenant {user['org_code']}): temporary password OK, "
+                "a new password is required (AM login not called)")
+            raise PasswordChangeRequired(STORE.new_ticket(org, username, CFG["first_login_ticket_seconds"]))
+        if user["user_status"] != "ACTIVE":     # the first login is done: tell PostgreSQL
+            db_set_status(user["user_id"], pending=False)
     except DbError as e:
         log(f"database error at sign-in: {e}")
         raise OAuthError(503, "server_error", f"Database not reachable: {e}")
-    if not user:
-        log(f"sign-in refused: no user '{username}' in tenant '{org}'")
-        raise OAuthError(400, "invalid_grant", "Wrong tenant, username or password.")
-    if user["user_status"] != "ACTIVE" or user["tenant_status"] != "ACTIVE":
-        log(f"sign-in refused: '{username}' is {user['user_status']}, tenant {user['tenant_status']}")
-        raise OAuthError(400, "invalid_grant", "This account or its tenant is not active.")
 
-    token_id = secrets.token_urlsafe(24)   # public: the loginId the AM sends back with the keys
+    token_id = secrets.token_urlsafe(24)   # public: the loginId the AM sends back with the keys   #pp
     access = secrets.token_urlsafe(32)
     refresh = secrets.token_urlsafe(32) if with_refresh else None
     # The session is committed BEFORE the AM call: the jar delivers the keys to am_keys
@@ -347,7 +506,16 @@ def sign_in(org, username, password, client_id, scope, with_refresh):
     except DbError as e:
         log(f"database error at sign-in: {e}")
         raise OAuthError(503, "server_error", f"Database error: {e}")
+    # PostgreSQL tells the AM when a role changes; this repairs it if the AM was down then.
+    am_set_role(user)
     ok, msg, unreachable = call_am_login(user, password, token_id)
+    if ok is None:      # the password is right (checked above): the AM's copy is old or missing
+        log(f"the AM does not know the current password of '{username}': sending it")
+        try:
+            am_set_password(user, password)
+            ok, msg, unreachable = call_am_login(user, password, token_id)
+        except AmError as e:
+            msg = str(e)
     if not ok:
         try:
             psql("SELECT oauth_end_sessions(ARRAY[:'tid'], 'login_failed');", tid=token_id)
@@ -358,6 +526,149 @@ def sign_in(org, username, password, client_id, scope, with_refresh):
     log(f"'{username}' (tenant {user['org_code']}) signed in, session {token_id[:6]}... "
         f"(client {client_id}, login_status = 1)")
     return {**user, "token_id": token_id}, access, refresh
+
+
+# ---------------------------------------------------------------- passwords and users
+def password_rules():
+    return [f"at least {CFG['password_min_length']} characters (at most 72 bytes)",
+            "an uppercase letter, a lowercase letter and a digit",
+            "not containing your username", "different from the current password"]
+
+
+def password_problems(password, username):
+    out = []
+    if len(password) < CFG["password_min_length"]:
+        out.append(f"needs at least {CFG['password_min_length']} characters")
+    if len(password.encode()) > 72:
+        out.append("is longer than 72 bytes")
+    for pattern, what in ((r"[A-Z]", "an uppercase letter"), (r"[a-z]", "a lowercase letter"),
+                          (r"[0-9]", "a digit")):
+        if not re.search(pattern, password):
+            out.append(f"needs {what}")
+    if username.lower() in password.lower():
+        out.append("must not contain your username")
+    return out
+
+
+def check_new_password(org, username, new, confirm):
+    if confirm != new:
+        raise OAuthError(400, "invalid_password", "The two new passwords are not the same.")
+    problems = password_problems(new, username)
+    if not problems and STORE.check(org, username, new):
+        problems = ["must be different from the current password"]
+    if problems:
+        raise OAuthError(400, "invalid_password", "The new password " + ", ".join(problems) + ".")
+
+
+def save_new_password(user, new):
+    """The AM first: if it fails, nothing has changed and the user can try again."""
+    try:
+        am_set_password(user, new)
+    except AmError as e:
+        raise OAuthError(503, "server_error", f"Your password was not changed, please try again: {e}")
+    STORE.set_password(user["org_code"], user["username"], new, must_change=False)
+
+
+def complete_first_login(ticket, new, confirm, client_id, scope, with_refresh):
+    """The user's own password: the AM, this store, then PostgreSQL's status. Then signs them in
+    the normal way. Returns what sign_in returns."""
+    if not (ticket and new):
+        raise OAuthError(400, "invalid_request", "first_login_ticket and new_password are required.")
+    with password_lock:
+        cred = STORE.ticket_user(ticket)
+        if not cred:
+            raise OAuthError(400, "invalid_grant", "This password change has expired or was already "
+                             "used. Sign in again with your temporary password.")
+        check_new_password(cred["org_code"], cred["username"], new, confirm)
+        try:
+            user = db_find_user(cred["org_code"], cred["username"])
+        except DbError as e:
+            raise OAuthError(503, "server_error", f"Database error: {e}")
+        if not user or user["user_status"] == "DISABLED" or user["tenant_status"] != "ACTIVE":
+            raise OAuthError(400, "invalid_grant", "This account or its tenant is not active.")
+        save_new_password(user, new)
+    log(f"'{user['username']}' (tenant {user['org_code']}) set a new password: sent to the AM, "
+        "first login done")
+    try:      # this also sets PostgreSQL's status to ACTIVE
+        return sign_in(user["org_code"], user["username"], new, client_id, scope, with_refresh)
+    except OAuthError as e:
+        raise OAuthError(e.status, e.error, "Your new password is set, but the sign-in failed: "
+                         f"{e.description} Sign in with your new password.")
+
+
+def change_password(session, current, new, confirm):
+    """A signed-in user's own password. Their other sessions end."""
+    if not (current and new):
+        raise OAuthError(400, "invalid_request", "current_password and new_password are required.")
+    with password_lock:
+        authenticate(session["org_code"], session["username"], current)
+        check_new_password(session["org_code"], session["username"], new, confirm)
+        try:
+            user = db_find_user(session["org_code"], session["username"])
+            save_new_password(user, new)
+            psql(f"""SELECT oauth_end_sessions(ARRAY(SELECT token_id::text FROM oauth_tokens
+ WHERE user_id = {int(user['user_id'])} AND token_id <> :'tid' AND revoked_at IS NULL), 'password_changed');""",
+                 tid=session["token_id"])
+        except DbError as e:
+            raise OAuthError(503, "server_error", f"Database error: {e}")
+    log(f"'{user['username']}' (tenant {user['org_code']}) changed their password: sent to the AM")
+
+
+def new_temporary_password():
+    return "Temp-" + secrets.token_urlsafe(9) + "-1a"
+
+
+def db_roles():
+    """The roles a new user can get. A TENANT_ADMIN is only made by whoever sets up the tenant."""
+    return psql("SELECT json_build_object('r', json_agg(role_name ORDER BY role_id)) "
+                "FROM roles WHERE role_name <> 'TENANT_ADMIN'")["r"] or []
+
+
+def create_user(admin, p):
+    """A new user of the admin's own tenant: this store first, then PostgreSQL, then the AM."""
+    if admin["role"] not in CFG["user_admin_roles"]:
+        raise OAuthError(403, "access_denied", f"Only {' or '.join(CFG['user_admin_roles'])} may create users.")
+    f = {k: p.get(k, "").strip() for k in ("username", "first_name", "last_name", "role", "department_id")}
+    temp = p.get("temporary_password", "") or new_temporary_password()
+    org = admin["org_code"]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,79}", f["username"]):
+        raise OAuthError(400, "invalid_request", "username: 1 to 80 letters, digits, dots, _, @ or -, "
+                         "starting with a letter or digit.")
+    if not all(0 < len(f[k]) <= 50 and f[k].isprintable() for k in ("first_name", "last_name")):
+        raise OAuthError(400, "invalid_request", "first_name and last_name are required (at most 50 characters).")
+    if not re.fullmatch(r"([0-9]{1,18})?", f["department_id"]):
+        raise OAuthError(400, "invalid_request", "department_id must be a number.")
+    if len(temp) < 8 or len(temp.encode()) > 72:
+        raise OAuthError(400, "invalid_password", "The temporary password must be 8 characters to 72 bytes.")
+    with password_lock:
+        try:
+            roles = db_roles()
+            if f["role"] not in roles:
+                raise OAuthError(400, "invalid_request", f"role must be one of: {', '.join(roles)}.")
+            if db_find_user(org, f["username"]):
+                raise OAuthError(409, "user_exists", f"'{f['username']}' already exists in {org}.")
+            STORE.set_password(org, f["username"], temp, must_change=True)
+            try:
+                db_create_user(admin["tenant_id"], f["username"], f["first_name"], f["last_name"],
+                               f["role"], f["department_id"])
+            except DbError:
+                STORE.delete(org, f["username"])
+                raise
+            user = db_find_user(org, f["username"])
+        except DbError as e:
+            log(f"could not create '{f['username']}': {e}")
+            if "foreign key" in str(e):
+                raise OAuthError(400, "invalid_request", "There is no such department in this tenant.")
+            raise OAuthError(503, "server_error", f"The user was not created: {e}")
+        registered, note = True, "The user was created."
+        try:
+            am_set_password(user, temp, new_user=True)
+        except AmError as e:     # not lost: the first login registers the user
+            registered, note = False, f"The user was created, but the AM gets them only at the first login: {e}"
+    log(f"'{admin['username']}' created '{f['username']}' ({f['role']}, tenant {org}), first login pending"
+        + ("" if registered else "; NOT in the AM yet"))
+    return {"message": note, "tenant": org, "username": f["username"], "role": f["role"],
+            "status": "PENDING_FIRST_LOGIN", "temporary_password": temp, "am_registered": registered}
 
 
 def check_scope(requested, allowed):
@@ -449,13 +760,19 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path == "/":
             return self.home()
+        if path in ("/users", "/password"):
+            _, s = self.session()
+            if not s:
+                return self.home()
+            return self.users_page(s) if path == "/users" else self.password_page()
         if path == "/api/me":
             return self.api_me()
         if path == "/oauth/userinfo":
             return self.userinfo()
         if path in ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"):
             return self.metadata()
-        if path in ("/oauth/token", "/oauth/introspect", "/oauth/revoke", "/login", "/logout"):
+        if path in ("/oauth/token", "/oauth/introspect", "/oauth/revoke", "/oauth/first-login",
+                    "/login", "/first-login", "/logout"):
             return self.send_json(405, {"error": "invalid_request", "error_description": "Use POST."},
                                   {"Allow": "POST"})
         self.send_json(404, {"message": "No such endpoint.", "code": "NO_SUCH_ENDPOINT"})
@@ -464,7 +781,13 @@ class Handler(BaseHTTPRequestHandler):
         routes = {"/login": self.browser_login,
                   "/logout": lambda: self.logout(browser=True),
                   "/api/logout": lambda: self.logout(browser=False),
+                  "/first-login": self.browser_first_login,
+                  "/users": self.browser_create_user,
+                  "/password": self.browser_password,
+                  "/oauth/users": self.api_create_user,
+                  "/oauth/password": self.api_password,
                   "/oauth/token": self.token,
+                  "/oauth/first-login": self.first_login,
                   "/oauth/introspect": self.introspect,
                   "/oauth/revoke": self.revoke,
                   "/oauth/userinfo": self.userinfo}
@@ -502,8 +825,56 @@ class Handler(BaseHTTPRequestHandler):
                 log(f"'{s['username']}' refreshed session {s['token_id'][:6]}...")
             else:
                 raise OAuthError(400, "unsupported_grant_type", "Use grant_type=password or refresh_token.")
+        except PasswordChangeRequired as e:
+            return self.send_json(400, {
+                "error": "password_change_required",
+                "error_description": "First sign-in: choose a new password.",
+                "first_login_ticket": e.ticket,
+                "first_login_endpoint": ISSUER + "/oauth/first-login",
+                "expires_in": CFG["first_login_ticket_seconds"],
+                "password_rules": password_rules()})
         except OAuthError as e:
             return self.send_oauth_error(e)
+        self.send_tokens(s, access, refresh, scope)
+
+    def first_login(self):
+        """The new password of a first sign-in; answers like /oauth/token."""
+        p = self.params()
+        try:
+            cid = self.client_id(p)
+            scope = check_scope(p.get("scope"), CFG["scopes"])
+            new = p.get("new_password", "")
+            s, access, refresh = complete_first_login(p.get("first_login_ticket", "").strip(), new,
+                                                      p.get("confirm_password", new), cid, scope,
+                                                      with_refresh=True)
+        except OAuthError as e:
+            return self.send_oauth_error(e)
+        self.send_tokens(s, access, refresh, scope)
+
+    def need_session(self):
+        _, s = self.session()
+        if not s:
+            raise OAuthError(401, "invalid_token", "Sign in first (Authorization: Bearer <access token>).")
+        return s
+
+    def api_create_user(self):
+        p = self.params()
+        try:
+            created = create_user(self.need_session(), p)
+        except OAuthError as e:
+            return self.send_oauth_error(e)
+        self.send_json(201, created)
+
+    def api_password(self):
+        p = self.params()
+        new = p.get("new_password", "")
+        try:
+            change_password(self.need_session(), p.get("current_password", ""), new, p.get("confirm_password", new))
+        except OAuthError as e:
+            return self.send_oauth_error(e)
+        self.send_json(200, {"message": "Password changed."})
+
+    def send_tokens(self, s, access, refresh, scope):
         self.send_json(200, {"access_token": access, "token_type": "Bearer",
                              "expires_in": CFG["token_lifetime_seconds"],
                              "refresh_token": refresh,
@@ -571,6 +942,9 @@ class Handler(BaseHTTPRequestHandler):
             "introspection_endpoint": ISSUER + "/oauth/introspect",
             "revocation_endpoint": ISSUER + "/oauth/revoke",
             "userinfo_endpoint": ISSUER + "/oauth/userinfo",
+            "first_login_endpoint": ISSUER + "/oauth/first-login",
+            "password_endpoint": ISSUER + "/oauth/password",
+            "users_endpoint": ISSUER + "/oauth/users",
             "grant_types_supported": ["password", "refresh_token"],
             "response_types_supported": [],
             "scopes_supported": CFG["scopes"],
@@ -586,9 +960,90 @@ class Handler(BaseHTTPRequestHandler):
             _, access, _ = sign_in(p.get("tenant", "").strip(), p.get("username", "").strip(),
                                    p.get("password", ""), "erms_web", " ".join(CFG["scopes"]),
                                    with_refresh=False)
+        except PasswordChangeRequired as e:
+            return self.new_password_page(e.ticket)
         except OAuthError as e:
             return self.home(f'<p class="bad">{html.escape(e.description)}</p>',
                              401 if e.error in ("invalid_grant", "invalid_request") else e.status)
+        self.signed_in(access)
+
+    def browser_first_login(self):
+        p = self.params()
+        ticket = p.get("first_login_ticket", "").strip()
+        try:
+            _, access, _ = complete_first_login(ticket, p.get("new_password", ""),
+                                                p.get("confirm_password", ""), "erms_web",
+                                                " ".join(CFG["scopes"]), with_refresh=False)
+        except OAuthError as e:
+            retry = bool(ticket and STORE.ticket_user(ticket))   # still pending: same form again
+            notice = f'<p class="bad">{html.escape(e.description)}</p>'
+            return self.new_password_page(ticket, notice, e.status) if retry else self.home(notice, e.status)
+        self.signed_in(access)
+
+    def new_password_page(self, ticket, notice="", status=200):
+        rules = "".join(f"<li>{html.escape(r)}</li>" for r in password_rules())
+        self.send(status, page("Choose a new password", f"""{notice}
+<p>This is your first sign-in. Replace your temporary password to activate your account.</p>
+<ul>{rules}</ul>
+<form method="post" action="/first-login">
+<input type="hidden" name="first_login_ticket" value="{html.escape(ticket)}">
+<label>New password<br><input name="new_password" type="password" autocomplete="new-password" autofocus></label><br>
+<label>New password again<br><input name="confirm_password" type="password" autocomplete="new-password"></label><br>
+<button>Set password and sign in</button></form>"""))
+
+    # The session cookie is SameSite=Lax, so another site cannot send these forms for the user.
+    def browser_create_user(self):
+        p = self.params()
+        _, s = self.session()
+        if not s:
+            return self.home('<p class="bad">Sign in first.</p>', 401)
+        try:
+            u = create_user(s, p)
+        except OAuthError as e:
+            return self.users_page(s, f'<p class="bad">{html.escape(e.description)}</p>', e.status, p)
+        self.users_page(s, f"""<p class="ok">{html.escape(u['message'])}</p>
+<p>Give <b>{html.escape(u['username'])}</b> this temporary password; it is shown only now:</p>
+<pre>{html.escape(u['temporary_password'])}</pre>""", 201)
+
+    def users_page(self, s, notice="", status=200, p=None):
+        if s["role"] not in CFG["user_admin_roles"]:
+            return self.home('<p class="bad">Your role may not create users.</p>', 403)
+        try:
+            roles = db_roles()
+        except DbError as e:
+            return self.home(f'<p class="bad">Database error: {html.escape(str(e))}</p>', 503)
+        old = {k: html.escape((p or {}).get(k, "")) for k in ("username", "first_name", "last_name", "role")}
+        options = "".join(f"<option{' selected' if r == old['role'] else ''}>{html.escape(r)}</option>" for r in roles)
+        self.send(status, page(f"New user in {s['org_code']}", f"""{notice}<form method="post" action="/users">
+<label>Username<br><input name="username" value="{old['username']}"></label><br>
+<label>First name<br><input name="first_name" value="{old['first_name']}"></label><br>
+<label>Last name<br><input name="last_name" value="{old['last_name']}"></label><br>
+<label>Role<br><select name="role">{options}</select></label><br><br>
+<label>Temporary password (empty: one is made up)<br><input name="temporary_password" autocomplete="off"></label><br>
+<button>Create user</button></form><p><a href="/">Back</a></p>"""))
+
+    def browser_password(self):
+        p = self.params()
+        _, s = self.session()
+        if not s:
+            return self.home('<p class="bad">Sign in first.</p>', 401)
+        try:
+            change_password(s, p.get("current_password", ""), p.get("new_password", ""),
+                            p.get("confirm_password", ""))
+        except OAuthError as e:
+            return self.password_page(f'<p class="bad">{html.escape(e.description)}</p>', e.status)
+        self.home('<p class="ok">Your password was changed.</p>')
+
+    def password_page(self, notice="", status=200):
+        rules = "".join(f"<li>{html.escape(r)}</li>" for r in password_rules())
+        self.send(status, page("Change your password", f"""{notice}<ul>{rules}</ul>
+<form method="post" action="/password">
+<label>Current password<br><input name="current_password" type="password" autocomplete="current-password"></label><br>
+<label>New password<br><input name="new_password" type="password" autocomplete="new-password"></label><br>
+<label>New password again<br><input name="confirm_password" type="password" autocomplete="new-password"></label><br>
+<button>Change password</button></form><p><a href="/">Back</a></p>"""))
+
+    def signed_in(self, access):
         self.send(303, "", headers={"Location": "/", "Set-Cookie":
                                     f"sid={access}; HttpOnly; SameSite=Lax; Path=/; "
                                     f"Max-Age={CFG['token_lifetime_seconds']}"})
@@ -613,7 +1068,8 @@ class Handler(BaseHTTPRequestHandler):
         if s:
             left = max(0, s["exp"] - int(time.time()))
             body = f"""{notice}<p>Signed in as <b>{html.escape(s['username'])}</b>, tenant
-<b>{html.escape(s['org_code'])}</b> ({s['tenant_id']}) · user_id {s['user_id']}</p>
+<b>{html.escape(s['org_code'])}</b> ({s['tenant_id']}), {html.escape(s['role'] or 'no role')} · user_id {s['user_id']}</p>
+<p>{'<a href="/users">Create a user</a> · ' if s['role'] in CFG["user_admin_roles"] else ''}<a href="/password">Change password</a></p>
 <p class="muted">Session {html.escape(s['token_id'][:6])}... (the loginId the AM sends the keys with)
 · expires in {left // 60} min</p>
 <form method="post" action="/logout"><button>Sign out</button></form>
@@ -664,13 +1120,16 @@ if __name__ == "__main__":
     print(f"  AM: {am_url() or 'NOT SET'}{CFG['am_login_path']}   database: {CFG['db_name']}", flush=True)
     try:
         ready = (psql("SELECT json_build_object('ok', to_regclass('oauth_tokens') IS NOT NULL "
-                      "AND to_regproc('oauth_sweep') IS NOT NULL);") or {}).get("ok")
+                      "AND to_regproc('oauth_sweep') IS NOT NULL);") or {})
     except DbError as e:
         ready = None
         print(f"  database not reachable yet: {e}")
-    if ready is False:
+    if ready and not ready["ok"]:
         print(r"  oauth_tokens is missing: run  psql -U postgres -d erms -f D:\postgres-dev\merged\05_oauth.sql")
         raise SystemExit(1)
+    if STORE.count() == 0:
+        print("  no passwords yet, nobody can sign in: run  python manage_users.py test-users  (test data),")
+        print("  or  python manage_users.py set-password <tenant> <user>  for the first tenant admin")
     threading.Thread(target=sweeper, daemon=True).start()
     try:
         ThreadingHTTPServer(("127.0.0.1", CFG["port"]), Handler).serve_forever()

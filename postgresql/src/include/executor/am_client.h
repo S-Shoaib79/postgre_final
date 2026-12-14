@@ -26,6 +26,7 @@ extern "C"
  *
  *	"tenants"      POST  a tenant          (body: {"slug", "name"}; admin API)
  *	"users"        POST  a user            (body: {"username", "role", "displayName"})
+ *	"user_role"    PUT   a user's new role (username in the path; body: {"role"})
  *	"roles"        POST  the role-asset matrix ({"ROLE": ["A01", ...]}; admin API)
  *	"user_assets"  GET   a user's assets and values (username in the path)
  *

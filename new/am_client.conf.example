@@ -43,5 +43,6 @@ keys_wait_seconds = 10
 # path.users = /api/v1/users
 # path.roles = /api/v1/roles
 # path.user_assets = /api/v1/users/{username}/assets
+# path.user_role = /api/v1/users/{username}/role
 # path.admin_token = /api/admin/auth/token
 # path.admin_logout = /api/admin/auth/logout

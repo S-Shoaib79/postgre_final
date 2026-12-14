@@ -18,11 +18,13 @@ import secrets
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TYPES = ["A01", "A02", "A03", "A04"]
 passwords = {}  # (sha256 of api key, tenant id, username) -> password hash
+roles = {}      # the same key -> role name, when the AM was told
 lock = threading.Lock()
 
 
@@ -30,10 +32,10 @@ def pw_hash(password):
     return hashlib.sha256(password.encode()).hexdigest()
 
 
-def send_keys(args, api_key, login_id, username):
+def send_keys(args, api_key, login_id, username, role=None):
     time.sleep(1)
     assets = [{"name": t, "value": base64.b64encode(hashlib.sha256(f"{api_key}|{t}".encode()).digest()).decode()}
-              for t in TYPES]
+              for t in TYPES if role != "TENANT_ADMIN"]   # no protected types: an empty list
     body = json.dumps({"loginId": login_id, "username": username, "assets": assets}).encode()
     req = urllib.request.Request(args.keys_endpoint, data=body, method="POST",
                                  headers={"Content-Type": "application/json", "X-AM-Secret": args.secret})
@@ -59,7 +61,42 @@ class Handler(BaseHTTPRequestHandler):
     def failure(self, status, message):
         return self.reply(status, {"result": "FAILURE", "message": message})
 
+    def user_call(self, username, doc):
+        """POST /api/v1/users, PUT /api/v1/users/{u}/password and /role, as in the jar."""
+        api_key = self.headers.get("X-Api-Key", "")
+        if not api_key:
+            return self.failure(401, "X-Api-Key is required.")
+        who = (hashlib.sha256(api_key.encode()).hexdigest(), "-", username)
+        with lock:
+            if self.command == "POST":
+                if who in passwords:
+                    return self.failure(409, "User already exists.")
+            elif who not in passwords:
+                return self.failure(404, "No such user.")
+            if doc.get("password"):
+                passwords[who] = pw_hash(doc["password"])
+            if "role" in doc:
+                roles[who] = doc["role"]
+        print(f"  {self.command} {self.path} '{username}' role={doc.get('role')}", flush=True)
+        self.reply(201 if self.command == "POST" else 200, {"message": "OK", "data": None})
+
+    def body(self):
+        try:
+            return json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        except ValueError:
+            return {}
+
+    def do_PUT(self):
+        parts = self.path.split("/")      # /api/v1/users/{u}/password
+        doc = self.body()
+        if len(parts) != 6 or parts[1:4] != ["api", "v1", "users"] or parts[5] not in ("password", "role"):
+            return self.failure(404, "No such endpoint.")
+        self.user_call(urllib.parse.unquote(parts[4]), doc)
+
     def do_POST(self):
+        if self.path == "/api/v1/users":
+            doc = self.body()
+            return self.user_call(doc.get("username", ""), doc)
         if self.path != "/api/v1/auth/login":
             return self.failure(404, "No such endpoint.")
         api_key = self.headers.get("X-Api-Key", "")
@@ -87,7 +124,7 @@ class Handler(BaseHTTPRequestHandler):
                 note = "password matches"
         print(f"  login '{username}' (tenant {tenant_id}): {note} -> OK; sending keys to the keys endpoint",
               flush=True)
-        threading.Thread(target=send_keys, args=(ARGS, api_key, login_id, username), daemon=True).start()
+        threading.Thread(target=send_keys, args=(ARGS, api_key, login_id, username, roles.get(who)), daemon=True).start()
         self.reply(200, {"result": "OK"})
 
     def log_message(self, fmt, *args):

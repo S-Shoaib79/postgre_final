@@ -90,8 +90,7 @@ static const char *const amk_check_sql =
 " WHEN jsonb_typeof($1::jsonb) <> 'object' THEN 'INVALID_JSON'"
 " WHEN coalesce($1::jsonb ->> 'username', '') = '' THEN 'MISSING_USERNAME'"
 " WHEN coalesce($1::jsonb ->> 'loginId', '') = '' THEN 'MISSING_LOGIN_ID'"
-" WHEN jsonb_typeof($1::jsonb -> 'assets') IS DISTINCT FROM 'array'"
-"   OR jsonb_array_length($1::jsonb -> 'assets') = 0 THEN 'MISSING_ASSETS'"
+" WHEN jsonb_typeof($1::jsonb -> 'assets') IS DISTINCT FROM 'array' THEN 'MISSING_ASSETS'"
 " WHEN EXISTS (SELECT 1 FROM jsonb_array_elements($1::jsonb -> 'assets') e"
 "   WHERE jsonb_typeof(e) <> 'object' OR coalesce(e ->> 'name', '') = ''"
 "   OR coalesce(e ->> 'value', '') !~ '^[A-Za-z0-9+/]{43}=$') THEN 'INVALID_VALUE'"
@@ -227,7 +226,7 @@ amk_store_once(const char *json, AmkResult *r)
 		else if (strcmp(problem, "MISSING_LOGIN_ID") == 0)
 			amk_reply(r, 400, problem, "loginId is required: the id the login server sent with the login.");
 		else if (strcmp(problem, "MISSING_ASSETS") == 0)
-			amk_reply(r, 400, problem, "assets must be a non-empty list.");
+			amk_reply(r, 400, problem, "assets must be a list (empty for a role without protected types).");
 		else if (strcmp(problem, "INVALID_VALUE") == 0)
 			amk_reply(r, 400, problem,
 					  "Each asset needs a name (type id, e.g. A01) and a value: a 32-byte key in base64 (44 characters ending in '=').");

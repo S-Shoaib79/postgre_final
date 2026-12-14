@@ -4560,6 +4560,7 @@ static void _PGS_Discreet_W1_Update(Relation rel,
  *	UPDATE tenants that sets status          a disabled tenant
  *	UPDATE user_accounts that sets login_status or status
  *	                                         login (1), logout (0), disabled
+ *	UPDATE employees that sets role_id       the employee's user has a new role
  *	any write to roles, protected_type_catalog,
  *	  role_protected_type_permissions        the matrix changed
  *
@@ -4671,6 +4672,13 @@ _PGS_RuntimeSecurity_CaptureRow(ModifyTableState *mtstate,
 		if (!_PGS_rsc_row_id(rel, slot, "user_id", &id))
 			return;
 		kind = RSC_USER_STATUS;
+	}
+	else if (strcmp(relname, "employees") == 0 && operation == CMD_UPDATE)
+	{
+		if (!_PGS_rsc_sets_column(rel, resultRelInfo, estate, "role_id") ||
+			!_PGS_rsc_row_id(rel, slot, "employee_id", &id))
+			return;
+		kind = RSC_ROLE_CHANGED;
 	}
 	else
 		return;

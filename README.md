@@ -1,62 +1,269 @@
-# PostgreSQL runtime security: AM keys + OAuth 2.0 token flow
+# PostgreSQL runtime security: AM keys, encrypted data and OAuth login
 
-A modified PostgreSQL that runs Secure-ERMS's security by itself. Plain SQL on the tables is
-enough, with no application code:
+A modified PostgreSQL that runs Secure-ERMS's security by itself, with a login server next to it.
 
-- it tells the access manager (AM, `asset-access-service.jar`) about tenants and users as they
-  are inserted,
-- an OAuth 2.0 login server (`login-server/`) signs users in through the AM, and the AM sends the
-  user's keys **straight to PostgreSQL** (the `am_keys` background worker), so the login app never
-  sees a key,
-- PostgreSQL stores one 32-byte key per protected type in `user_asset_map`, only for a live OAuth
-  session of that user, and removes them on logout, revoke or expiry, or when the user or tenant
-  is disabled.
+| Part | What it does |
+|---|---|
+| **OAuth login server** (`login-server/`) | Creates users, keeps and checks their passwords, signs them in |
+| **PostgreSQL** (modified) | Lists tenants and users, stores the protected data encrypted, shows it only to those allowed |
+| **AM** (`asset-access-service.jar`) | Knows which role may use which protected type, and sends the keys for it |
+
+PostgreSQL has no passwords, and the login server never sees a key: the AM sends the keys straight
+to PostgreSQL.
 
 Built on upstream PostgreSQL commit `9e7d152488f197e96f171f0714459c227c3f7693` (master).
-Windows only (MSVC + Ninja, WinHTTP).
+Windows only.
 
-> **Paths:** the scripts use `D:\postgres-dev` as the root. Clone this repo to
-> `D:\postgres-dev`, or change the paths in the `*.bat` files, `login-server\config.json` and
-> `merged\*.bat`.
+**New here?** Do sections 1 to 5 in order, then test with section 6.
+**Already have an older copy running?** Go to [Updating](#updating-an-older-copy).
 
 ---
 
-## The flow
+## 1. What you need
 
-```
- Setup (setup_merged_jar.ps1, plain SQL; PostgreSQL's hooks call the AM):
- 1. Metadata loaded once        roles + protected types + permission matrix ──► AM
- 2. INSERT INTO tenants         ──► AM creates the tenant (and its key values)
- 3. INSERT INTO user_accounts   ──► AM creates the user
+| Need | Notes |
+|---|---|
+| Windows 10 or 11, 64-bit | about 10 GB free |
+| Visual Studio Build Tools, "Desktop development with C++" | the compiler |
+| Strawberry Perl | also brings the OpenSSL that the encryption (`pgcrypto`) needs |
+| WinFlexBison | `winget install WinFlexBison.win_flex_bison` |
+| Python 3.10 or newer, on the PATH | the login server needs no extra packages |
+| Meson and Ninja | `pip install meson ninja` |
+| Git | |
+| Java 21 | only for the AM jar |
+| `asset-access-service.jar` | **not in this repo** (too large): ask the team for it. Without it, use the stand-in of section 8 |
 
- Login (browser form or POST /oauth/token):
- 4. client ──► login app (7000)         tenant, username, password
- 5. login app ──► PostgreSQL            session saved in oauth_tokens (pending: no token handed out),
-                                        login_status = 1; the hook creates the empty user_asset_map rows
- 6. login app ──► AM (8080)             POST /api/v1/auth/login  X-Api-Key: <tenant key>
-                                        {username, password, requestId = loginId}
- 7. AM ──► PostgreSQL am_keys (7001)    POST /api/am/keys  X-Asset-Delivery-Secret: <push_secret>
-                                        {tenant, username, role, requestId, assets: [{name, value}]}
-    am_keys checks: secret; requestId = a live session of this user; 32-byte keys
-    ──► keys written to user_asset_map, 200 to the AM
- 8. AM ──► login app                    200 OK (no keys)
- 9. login app ──► client                access token, refresh token, loginId
-    Any failure in 6-8 (wrong password, blocked, keys refused): the session is ended at once,
-    login_status = 0, no tokens.
+Ports used: 5432 (PostgreSQL), 7000 (login server), 7001 (PostgreSQL's keys endpoint), 8080 (AM).
+Another PostgreSQL already on 5432 must be stopped first.
 
- After login:
-10. userinfo / introspect / refresh     looked up in oauth_tokens (token hashes only)
-11. revoke / sign-out / expiry of the last session  ──► login_status = 0, keys removed
-12. user or tenant DISABLED             ──► keys removed at once
+### Clone to `D:\postgres-dev`
+
+```bat
+git clone https://github.com/S-Shoaib79/postgre_final.git D:\postgres-dev
 ```
 
-Test users, with password `<First name>-pass-1` set by the setup (e.g. `hana.kim` /
-`Hana-pass-1`):
-- Tenant `ACME` (1001): `hana.kim`, `alice.sharma`, ... `bob.lee` is `PENDING_FIRST_LOGIN`, so
-  his login is refused.
-- Tenant `GLOBEX` (1002): `greg.walsh`, ...
+The scripts use that folder. If you have no `D:` drive, the easiest way is
+`subst D: C:\some-folder` before cloning (again after each restart of Windows).
 
-Permission matrix (which key types each role gets):
+### Check these paths
+
+| File | Path | Change it if |
+|---|---|---|
+| `build.bat` and `postgresql-changes\contrib\am_keys\build_am_keys.bat` | `C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\...\vcvars64.bat` | your Visual Studio is another version or edition |
+| `build.bat` (two places) | `D:\strawberryperl\...` | Strawberry Perl is elsewhere (it installs to `C:\Strawberry` by default) |
+
+## 2. Build
+
+In a **cmd** window (not PowerShell). Use your own Visual Studio and Strawberry paths in the first
+two lines:
+
+```bat
+call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+set "PATH=D:\strawberryperl\perl\bin;D:\strawberryperl\c\bin;%LOCALAPPDATA%\Microsoft\WinGet\Packages\WinFlexBison.win_flex_bison_Microsoft.Winget.Source_8wekyb3d8bbwe;%PATH%"
+cd /d D:\postgres-dev
+meson setup build postgresql --prefix=D:/postgres-dev/install --buildtype=debugoptimized
+build.bat
+```
+
+Then, in the same window:
+
+```bat
+D:\postgres-dev\postgresql-changes\contrib\am_keys\build_am_keys.bat
+dir D:\postgres-dev\install\lib\pgcrypto.dll D:\postgres-dev\install\lib\am_keys.dll
+```
+
+- The first build takes a while. Expect `PostgreSQL built and installed successfully`, then
+  `am_keys.dll built and installed`, and both files listed by `dir`.
+- `pgcrypto.dll` missing? Meson did not find OpenSSL: check the Strawberry path, delete the `build`
+  folder and start this section again.
+- `meson setup` is needed only once. After a change in the C code: `stop.bat`, close every psql
+  window, `build.bat`, `build_am_keys.bat`, `start.bat`.
+
+## 3. Settings (once)
+
+### 3a. The database cluster
+
+```bat
+cd /d D:\postgres-dev
+install\bin\initdb.exe -D D:\postgres-dev\data -U postgres -A trust -E UTF8 --locale=C
+echo shared_preload_libraries = 'am_keys'>> data\postgresql.conf
+copy new\am_client.conf.example data\am_client.conf
+copy login-server\config.example.json login-server\config.json
+```
+
+`-A trust` means no database password on this machine: for development only.
+
+### 3b. One shared secret, in three files
+
+Make up one long random value and put the **same** one in all three:
+
+| File | Setting |
+|---|---|
+| `data\am_client.conf` | `push_secret` |
+| `login-server\config.json` | `push_secret` |
+| `asset-access-handoff\config\application.yml` | `app.asset-delivery.secret` |
+
+### 3c. The AM's passwords
+
+| In `asset-access-handoff\config\application.yml` | Same value in |
+|---|---|
+| `spring.datasource.password` | `YOUR-PASSWORD` in the command below |
+| `app.bootstrap.admin-password` | `admin_password` in `data\am_client.conf` |
+
+Also choose a `tenant_admin_password` in `data\am_client.conf`. Leave the other settings as they are.
+
+Put `asset-access-service.jar` in `asset-access-handoff\`, then create its database:
+
+```bat
+start.bat
+install\bin\psql.exe -U postgres -v app_password=YOUR-PASSWORD -f asset-access-handoff\sql\create_database.sql
+```
+
+**Do not commit these files with real values.** `data\`, `config.json` and the jar are ignored by
+git, but `application.yml` is not.
+
+## 4. Create the `erms` database
+
+Start the AM in its **own** window and leave it open:
+
+```bat
+cd /d D:\postgres-dev\asset-access-handoff
+java -jar asset-access-service.jar
+```
+
+When it says `Started AssetAccessApplication`, run in the first window:
+
+```bat
+cd /d D:\postgres-dev
+powershell -ExecutionPolicy Bypass -File merged\setup_merged_jar.ps1
+install\bin\psql.exe -U postgres -d erms -f merged\04_security.sql
+```
+
+Expect steps 1 to 5, one line per test user with their password, then `Done.`
+
+- This **deletes and rebuilds** the database `erms`.
+- It makes each tenant's API key in the AM and adds it to `data\am_client.conf`.
+- On a second run, warnings with `409` (`MAP_ALREADY_LOADED`, `TENANT_EXISTS`, `USER_EXISTS`) are
+  normal: the AM keeps what it has.
+
+## 5. Start and stop
+
+```bat
+powershell -ExecutionPolicy Bypass -File D:\postgres-dev\login-server\start.ps1
+```
+
+It starts whatever is not running yet (PostgreSQL, the AM, the login server), each server in its own
+window, and opens http://127.0.0.1:7000. Expect `Ready.` Leave the windows open.
+
+To stop: `powershell -ExecutionPolicy Bypass -File D:\postgres-dev\login-server\stop.ps1 -StopPostgres`,
+then Ctrl+C in the AM's window.
+
+## 6. Test it
+
+### Test users
+
+| Tenant | User | Password | Role |
+|---|---|---|---|
+| `ACME` | `tara.admin` | `Tara-pass-1` | TENANT_ADMIN, creates users |
+| `ACME` | `hugo.reyes` | `Hugo-pass-1` | HR_ADMIN |
+| `ACME` | `hana.kim` | `Hana-pass-1` | HR_MANAGER |
+| `ACME` | `dan.okafor` | `Dan-pass-1` | DEPT_MANAGER |
+| `ACME` | `pete.novak` | `Pete-pass-1` | PAYROLL_OFFICER |
+| `ACME` | `alice.sharma` | `Alice-pass-1` | EMPLOYEE |
+| `ACME` | `bob.lee` | `Bob-temp-1` (temporary) | EMPLOYEE, first login not done |
+| `GLOBEX` | `gina.morales`, `greg.walsh`, `carol.nguyen` | `Gina-pass-1`, `Greg-pass-1`, `Carol-pass-1` | |
+
+Capital letters count. Five wrong passwords block that user for 15 minutes.
+
+### 6a. All automatic
+
+With everything running and nobody signed in:
+
+```bat
+cd /d D:\postgres-dev
+python login-server\test_first_login.py
+python login-server\test_oauth.py
+python login-server\test_protected_reads.py
+install\bin\psql.exe -X -q -U postgres -d erms -f merged\test_erms_security.sql
+```
+
+| Test | Expect |
+|---|---|
+| `test_first_login.py`: create a user, first login, password changes | `36 of 36 checks passed` |
+| `test_oauth.py`: tokens, refresh, sign-out, keys | `22/22 passed` |
+| `test_protected_reads.py`: real value or `NOT ALLOWED` | `26 of 26 checks passed` |
+| `test_erms_security.sql`: the access rules | `ALL PASSED (38 Secure-ERMS checks)` |
+
+### 6b. Create a user, first login (browser)
+
+1. Sign in at http://127.0.0.1:7000 as `ACME` / `tara.admin` / `Tara-pass-1`.
+2. Click **Create a user**, fill it in with role `EMPLOYEE`, and copy the temporary password.
+3. In a private window, sign in as that user with the temporary password. Expect **Choose a new
+   password**.
+4. Choose one, for example `My-own-Pass-2`. Expect to be signed in, with the keys A01, A03 and A04
+   shown as `set`.
+5. Sign out. The temporary password is now refused, and the new one works.
+
+### 6c. Encrypted data (psql)
+
+Open psql: `install\bin\psql.exe -U postgres -d erms`
+
+1. With nobody signed in:
+   ```sql
+   SELECT employee_id, first_name, date_of_birth, ssn FROM employees WHERE employee_id = 3106;
+   ```
+   Expect `NOT ALLOWED` for `date_of_birth` and `ssn`, never encrypted text.
+2. Sign in `alice.sharma` in the browser and run it again. Expect the real `date_of_birth`, and
+   `NOT ALLOWED` for `ssn`: her role does not have it.
+3. Read as her role:
+   ```sql
+   SET erms.tenant_id = '1001';
+   SET erms.employee_id = '3106';
+   SET ROLE erms_employee;
+   SELECT date_of_birth FROM employees;      -- real value
+   SELECT ssn FROM employees;                -- ERROR: permission denied
+   RESET ROLE;
+   ```
+4. Sign her out and run step 1 again: `NOT ALLOWED`.
+
+A longer walk through every part, with the logs to look at: `TEST_FLOW.md`.
+
+---
+
+## 7. How it works
+
+```
+ Setup, once
+   roles, protected types, matrix, tenants ──► PostgreSQL ──► AM
+
+ A tenant admin creates a user                   (page /users, or POST /oauth/users)
+   login server   keeps the temporary password, "first login not done"
+   PostgreSQL     employee + user, status PENDING_FIRST_LOGIN, no password
+   AM             user, password and role
+
+ First login                                     (AM login NOT called, no keys)
+   login server   checks the temporary password, asks for a new one, checks the rules
+                  ──► AM gets the new password and role
+                  ──► PostgreSQL: status ACTIVE
+                  then the normal login below
+
+ Normal login
+   login server   checks the password (wrong: it stops here)
+                  ──► PostgreSQL: session in oauth_tokens, login_status = 1
+                  ──► AM: send this user's keys
+   AM             ──► PostgreSQL keys endpoint (7001): one key per type of the role,
+                      stored in user_asset_map only for a live session of that user
+   login server   gives the user their tokens; on any failure the session ends
+
+ After login
+   read a protected column      real value, or NOT ALLOWED
+   change password              login server + AM; the user's other sessions end
+   last session ends, or the user or tenant is disabled     keys removed at once
+   role changed                 AM is told, keys the new role does not have are removed
+                                (blocked by default, see below)
+```
+
+Who may use what (S select, I insert, U update):
 
 | Type | HR_ADMIN | HR_MANAGER | DEPT_MANAGER | PAYROLL_OFFICER | EMPLOYEE | TENANT_ADMIN |
 |---|---|---|---|---|---|---|
@@ -65,258 +272,99 @@ Permission matrix (which key types each role gets):
 | A03 Salary | | S | | S I U | S | |
 | A04 Account number | | | | S I U | S I U | |
 
-## Repository layout
+**Reading a protected column** shows the real value only if the role may read that type **and** a
+signed-in user of that tenant has the key. `COPY` and `pg_dump` still write the encrypted data, so
+backups can be restored.
+
+**Role changes** are refused by the client's schema (`Employee business role is immutable in this
+PoC`). `merged\allow_role_changes.sql` lifts that; run it only if the client agrees.
+
+**Passwords** are in `login-server\oauth.db`, as scrypt hashes. Back it up: if it is lost, every
+password must be set again. From the command line:
+
+```bat
+python login-server\manage_users.py set-password ACME tara.admin
+python login-server\manage_users.py temporary ACME bob.lee
+python login-server\manage_users.py test-users
+```
+
+More detail, and the calls for a frontend: `login-server\FIRST_LOGIN_FLOW.md`. All the OAuth
+endpoints: `login-server\README.md`.
+
+### Folders
 
 | Path | What |
 |---|---|
-| `postgresql/` | The full PostgreSQL source tree (commit above) with our changes already applied |
-| `patches/runtime-security.patch` | The same core changes, as one patch against the upstream commit |
-| `postgresql-changes/` | Only the changed or added source files, at their place in the tree |
-| `postgresql-changes/contrib/am_keys/` | The keys endpoint inside PostgreSQL (background worker + HTTP), built separately |
-| `merged/` | The `erms` database: schema, metadata, tenant data, OAuth tables, setup scripts |
-| `secure_erms/pack/baseline_schema.sql` | The client's Secure-ERMS schema (loaded by `merged/01_schema.sql`) |
-| `login-server/` | OAuth 2.0 login server, end-to-end token test, start/stop scripts, AM stub (optional) |
-| `asset-access-handoff/` | The AM: config, SQL and scripts (put `asset-access-service.jar` here; it is not in git) |
+| `postgresql/` | The full PostgreSQL source with our changes applied: this is what gets built |
+| `postgresql-changes/` | Only the files we changed or added, and the keys endpoint (`contrib/am_keys/`) |
+| `patches/runtime-security.patch` | The same changes as one patch against the upstream commit |
+| `merged/` | The `erms` database: schema, data, access rules, setup scripts |
+| `secure_erms/pack/` | The client's schema and access rules, unchanged |
+| `login-server/` | The login server, its tests, start and stop scripts |
+| `asset-access-handoff/` | The AM's config, SQL and scripts; the jar goes here |
 | `new/am_client.conf.example` | Template for `data\am_client.conf` |
-| `*.bat` | Build, start, stop, status, psql helpers |
+| `*.bat` | Build, start, stop, status and psql helpers |
 
-Not in git: `build\`, `install\`, `data\` (the cluster, with `am_client.conf`),
-`login-server\config.json`, the jar.
+Change C code in `postgresql/` **and** copy the file to `postgresql-changes/`.
 
----
+## 8. Without the AM jar
 
-## 1. Prerequisites
+`login-server\am_stub.py` stands in for the AM. Do sections 1 to 3b, then:
 
-- Windows 10/11, Visual Studio Build Tools (C++), Meson + Ninja, Git
-- Strawberry Perl and win_flex_bison (paths are set in `build.bat`; adjust them there)
-- Python 3.10+ (the login server and the test use only the standard library)
-- Java 21 (the AM jar)
+1. In `data\am_client.conf`: `url =` (empty), `api_key.1001 = test-acme` and
+   `api_key.1002 = test-globex` (any text).
+2. In `login-server\config.json`: `"am_url": "http://127.0.0.1:8097"`.
+3. Run:
+   ```bat
+   cd /d D:\postgres-dev
+   start.bat
+   merged\setup_merged.bat
+   install\bin\psql.exe -U postgres -d erms -f merged\04_security.sql
+   powershell -ExecutionPolicy Bypass -File login-server\start.ps1
+   ```
 
-## 2. Build PostgreSQL and am_keys
+`setup_merged.bat` says the AM does not have the passwords yet; that is fine, it gets them at each
+user's first sign-in. Then test with section 6.
 
-From an **x64 Native Tools Command Prompt for VS**:
+## Updating an older copy
+
+Close every psql window, then in cmd:
 
 ```bat
 cd /d D:\postgres-dev
-meson setup build postgresql --prefix=D:/postgres-dev/install --buildtype=debugoptimized
+powershell -ExecutionPolicy Bypass -File login-server\stop.ps1 -StopPostgres
+git pull
 build.bat
-D:\postgres-dev\postgresql-changes\contrib\am_keys\build_am_keys.bat
+postgresql-changes\contrib\am_keys\build_am_keys.bat
+start.bat
+install\bin\psql.exe -U postgres -d erms -f merged\05_oauth.sql
+install\bin\psql.exe -U postgres -d erms -f merged\oauth_passwords.sql
+install\bin\psql.exe -U postgres -d erms -f merged\04_security.sql
+powershell -ExecutionPolicy Bypass -File login-server\start.ps1
+python login-server\manage_users.py test-users
 ```
 
-- Run `meson setup` once only. After that, `build.bat` rebuilds and installs into `install\`.
-- `build_am_keys.bat` builds `am_keys.dll` into `install\lib`.
-- Run them again after a source change, then restart PostgreSQL.
+Your data stays. The last line is needed once: passwords used to be checked by the AM, and until it
+has run nobody can sign in.
 
-## 3. One-time configuration
-
-### 3a. The PostgreSQL cluster
-
-```bat
-D:\postgres-dev\install\bin\initdb.exe -D D:\postgres-dev\data -U postgres -A trust
-copy D:\postgres-dev\new\am_client.conf.example D:\postgres-dev\data\am_client.conf
-```
-
-- In `data\postgresql.conf`, set `shared_preload_libraries = 'am_keys'`.
-- In `data\am_client.conf`, set:
-
-  | Setting | Value |
-  |---|---|
-  | `url` | `http://127.0.0.1:8080` (the jar) |
-  | `admin_user` / `admin_password` | the jar's platform admin (same as in `application.yml`) |
-  | `tenant_admin_user` / `tenant_admin_password` | the first admin PostgreSQL creates in each new tenant |
-  | `push_secret` | a long random value. **The same value** goes in `application.yml` (`asset-delivery.secret`) and `login-server\config.json`. |
-  | `keys_port`, `keys_database`, `keys_wait_seconds` | leave at `7001`, `erms`, `10` |
-
-  The `api_key.<tenant_id>` lines are added by the setup in section 4.
-
-### 3b. The AM (jar)
-
-Copy `asset-access-service.jar` into `D:\postgres-dev\asset-access-handoff\`. Start
-PostgreSQL, then create the jar's database:
-
-```bat
-D:\postgres-dev\start.bat
-D:\postgres-dev\install\bin\psql.exe -U postgres -v app_password=YOUR-PASSWORD -f D:\postgres-dev\asset-access-handoff\sql\create_database.sql
-```
-
-In `asset-access-handoff\config\application.yml`:
-
-| Setting | Value |
-|---|---|
-| `spring.datasource.password` | the `YOUR-PASSWORD` above |
-| `app.bootstrap.admin-password` | the platform admin password (= `admin_password` in `am_client.conf`) |
-| `app.asset-delivery.url` | `http://127.0.0.1:7001/api/am/keys` (already set: PostgreSQL's `am_keys`) |
-| `app.asset-delivery.secret` | = `push_secret` in `am_client.conf` |
-
-### 3c. The login app
-
-```powershell
-cd D:\postgres-dev\login-server
-copy config.example.json config.json
-```
-
-In `config.json`, keep `"am_url": ""`, so the AM is the jar at the `url` in
-`am_client.conf`. Set `"push_secret"` to the same value as in `am_client.conf`.
-
-## 4. Set up `erms` with the jar
-
-| Step | Command | Expect |
-|---|---|---|
-| 1 | `D:\postgres-dev\start.bat` | `PostgreSQL started successfully` |
-| 2 | own window: `cd /d D:\postgres-dev\asset-access-handoff` then `java -jar asset-access-service.jar` | `Started AssetAccessApplication`; console at http://localhost:8080/login |
-| 3 | `powershell -ExecutionPolicy Bypass -File D:\postgres-dev\merged\setup_merged_jar.ps1` | steps 1-5, then `Done.` |
-
-Step 3 drops and rebuilds `erms`, then:
-- sends the matrix, the tenants and the users to the jar,
-- creates each tenant's API key in the jar and adds it to `am_client.conf` as `api_key.<tenant_id>`,
-- in its step 5, sets every test user's password in the jar to `<First name>-pass-1`.
-
-On a re-run, 409 warnings (`MAP_ALREADY_LOADED`, `TENANT_EXISTS`, `USER_EXISTS`) are expected:
-the jar keeps what it has.
-
-## 5. Test the login flow (browser)
-
-1. Start everything. This starts PostgreSQL if needed, the jar if it is not running, and the
-   login app, each in its own window:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File D:\postgres-dev\login-server\start.ps1
-   ```
-   Expect `keys endpoint (am_keys) listening on http://127.0.0.1:7001/api/am/keys`, then
-   `jar running on port 8080` (or `already running`), then `Ready.`
-2. In the browser that opens (http://127.0.0.1:7000), sign in with tenant `ACME`, user
-   `hana.kim` and password `Hana-pass-1`.
-3. Look at the tables:
-   ```powershell
-   & 'D:\postgres-dev\install\bin\psql.exe' -U postgres -d erms -f 'D:\postgres-dev\login-server\show_tables.sql'
-   ```
-   - `hana.kim` has `login_status = 1`.
-   - `user_asset_map` has her role's types (A01, A02, A03), each with a 44-character
-     `asset_key` delivered by the jar.
-   - `data\server.log` has `am_keys: keys for user "hana.kim" (loginId ...): stored [A01,A02,A03]`.
-4. Press **Sign out** and run step 3 again: `login_status = 0` and the keys are gone.
-5. Sign in with a wrong password. The page says `Wrong tenant, username or password.`,
-   `login_status` stays 0 and no keys are stored.
-
-## 6. Test the token system (OAuth 2.0)
-
-The login server is an OAuth 2.0 authorization server. Sessions live in PostgreSQL
-(`oauth_tokens`, created by `merged\05_oauth.sql`), so they survive a restart of the login app.
-Only SHA-256 hashes of the tokens are stored. The session id (`loginId`) is the `requestId` the
-jar sends back with the keys. `am_keys` stores keys only for that live session.
-
-| Endpoint | Standard | What |
-|---|---|---|
-| `POST /oauth/token` | RFC 6749 | `grant_type=password` (`tenant`, `username`, `password`) or `grant_type=refresh_token`. Each refresh replaces **both** tokens. |
-| `POST /oauth/introspect` | RFC 7662 | `token` → `{active: true, username, tenant_id, scope, exp, ...}` or `{active: false}` |
-| `POST /oauth/revoke` | RFC 7009 | ends the whole session (access or refresh token). Always `200`. |
-| `GET /oauth/userinfo` | | `Authorization: Bearer <token>` → user, tenant, which keys are set (never the keys) |
-| `GET /.well-known/oauth-authorization-server` | RFC 8414 | endpoint list |
-
-Access tokens last 1 hour (`token_lifetime_seconds`) and refresh tokens 8 hours
-(`refresh_token_lifetime_seconds`). Expired sessions are swept every `sweep_seconds`. A user
-stays logged in while **any** of their sessions is live.
-
-### 6a. Automated end-to-end test
-
-With the servers from section 5 running:
-
-```powershell
-python D:\postgres-dev\login-server\test_oauth.py
-```
-
-It signs in `alice.sharma` / `Alice-pass-1` (tenant ACME) and checks:
-- a wrong password is refused,
-- getting a token, then userinfo and introspect,
-- the keys arrive in `user_asset_map`,
-- refresh: the old tokens must stop working,
-- am_keys refuses a key push with a wrong `loginId`,
-- revoke, and the keys are removed.
-
-Expect every line to be `[PASS]`. Options: `--tenant`, `--username`, `--password`, `--server`.
-Note: the jar blocks a user for 15 minutes after 5 failed logins (`429`).
-
-### 6b. By hand (PowerShell)
-
-```powershell
-$S = 'http://127.0.0.1:7000'
-
-# 1. get a token pair (the jar has just delivered the keys to PostgreSQL)
-$t = Invoke-RestMethod -Method Post "$S/oauth/token" -Body @{grant_type='password'; tenant='ACME'; username='hana.kim'; password='Hana-pass-1'}
-$t   # access_token, refresh_token, expires_in, scope, login_id
-
-# 2. who is it, and which keys are set
-Invoke-RestMethod "$S/oauth/userinfo" -Headers @{Authorization = "Bearer $($t.access_token)"}
-
-# 3. introspect: active = true
-Invoke-RestMethod -Method Post "$S/oauth/introspect" -Body @{token=$t.access_token}
-
-# 4. refresh: new pair; the old access token is now inactive
-$t2 = Invoke-RestMethod -Method Post "$S/oauth/token" -Body @{grant_type='refresh_token'; refresh_token=$t.refresh_token}
-Invoke-RestMethod -Method Post "$S/oauth/introspect" -Body @{token=$t.access_token}    # active = false
-
-# 5. revoke: session ends, login_status = 0, keys removed
-Invoke-RestMethod -Method Post "$S/oauth/revoke" -Body @{token=$t2.refresh_token}
-Invoke-RestMethod -Method Post "$S/oauth/introspect" -Body @{token=$t2.access_token}   # active = false
-```
-
-After steps 1 and 5, run `show_tables.sql` (section 5, step 3) to see the keys appear and
-disappear.
-
-Negative checks:
-
-| Try | Expect |
-|---|---|
-| Wrong password | `/oauth/token` gives `400 invalid_grant`; no session, no keys |
-| `bob.lee` (`PENDING_FIRST_LOGIN`) | refused before the AM is called |
-| A key push with a wrong `loginId`, or one for a session that has ended | am_keys answers `409 NOT_SIGNED_IN` (the automated test checks this) |
-| A key push with a wrong secret | am_keys answers `401 INVALID_SECRET` |
-| Stop PostgreSQL's am_keys (or set a wrong `asset-delivery.secret`), then sign in | the jar answers `502 ASSET_DELIVERY_FAILED`, the login app gives `503 server_error`, and the session is ended |
-
-### 6c. Stop
-
-```powershell
-powershell -ExecutionPolicy Bypass -File D:\postgres-dev\login-server\stop.ps1 -StopPostgres
-```
-
-Stop the jar with Ctrl+C in its window.
-
-## 7. Login without the login app (PostgreSQL only)
-
-```sql
--- psql -U postgres -d erms
-UPDATE user_accounts SET login_status = 1 WHERE username = 'alice.sharma';
-SELECT type_id, asset_key FROM user_asset_map WHERE user_id = 4106;   -- rows A01, A03, A04
-UPDATE user_accounts SET login_status = 0 WHERE username = 'alice.sharma';
-SELECT type_id, asset_key FROM user_asset_map WHERE user_id = 4106;   -- keys gone
-```
-
-The keys themselves only arrive through a login with the jar (section 5), because the jar sends
-values only with a login delivery.
-
-## 8. Without the jar: the AM stub (optional)
-
-`login-server\am_stub.py` stands in for the jar, for development without Java. In
-`login-server\config.json`, set `"am_url": "http://127.0.0.1:8097"`, and in
-`data\am_client.conf` set `url =` (empty). Then run `setup_merged.bat` instead of
-`setup_merged_jar.ps1`, and `start.ps1` starts the stub instead of the jar. The stub keeps the
-first password it sees for each user.
-
-## Troubleshooting
+## When something fails
 
 | Problem | Fix |
 |---|---|
-| `am_keys is not listening on port 7001` | `shared_preload_libraries = 'am_keys'` is missing in `data\postgresql.conf`, or `am_keys.dll` was not built. Restart PostgreSQL after the change. |
-| Sign-in says `Sign-in is unavailable: the AM could not deliver the keys` | The jar got `502 ASSET_DELIVERY_FAILED`. Check that `asset-delivery.url` is `http://127.0.0.1:7001/api/am/keys` and `asset-delivery.secret` = `push_secret`, then look for `am_keys` lines in `data\server.log`. |
-| `Wrong tenant, username or password.` with the right password | The setup's step 5 did not set the passwords. Re-run `setup_merged_jar.ps1`, or set one with `PUT /api/v1/users/{username}/password`. |
-| `Too many failed sign-ins` | The jar blocks a user for 15 minutes after 5 failures. Wait, or try another user. |
-| `No API key for tenant ...` | `api_key.<tenant_id>` is missing in `am_client.conf`. Re-run `setup_merged_jar.ps1`. |
-| The jar stops with `Could not get Connection` | PostgreSQL is not running: run `start.bat` first, then the jar. |
-| `push_secret is empty in config.json` | Set it, with the same value as in `data\am_client.conf`. |
-| `Database erms is not reachable` | Run `merged\setup_merged_jar.ps1`. |
-| `oauth_tokens is missing` | `psql -U postgres -d erms -f D:\postgres-dev\merged\05_oauth.sql` |
-| WARNING `could not get the asset values from AM` at login | Harmless with the jar: PostgreSQL's login hook asks `GET /api/v1/users/{u}/assets`, and the jar sends values only with the login delivery. |
-| WARNING `AM refused ... (HTTP 401)` | Wrong `admin_password` or `api_key.<tenant_id>` in `am_client.conf`. |
-| You need to change the matrix in the jar | Stop the jar, run `psql -U postgres -f D:\postgres-dev\asset-access-handoff\sql\reset_database.sql`, start the jar, remove the `api_key.*` lines from `am_client.conf`, and run `setup_merged_jar.ps1`. |
-| `psql` is not recognized | Use `D:\postgres-dev\install\bin\psql.exe`, or run `env.bat` first. |
+| `Wrong tenant, username or password.` for everyone | The login server has no passwords yet: `python login-server\manage_users.py test-users` |
+| `Too many failed sign-ins` | Wait 15 minutes, or restart the login server |
+| `Sign-in is unavailable: the AM could not deliver the keys` | `push_secret` is not the same in the three files (3b), or `am_keys` is not running. Restart the AM after changing `application.yml` |
+| `am_keys is not listening on port 7001` | `shared_preload_libraries = 'am_keys'` is missing in `data\postgresql.conf`, or `am_keys.dll` was not built; restart PostgreSQL. Right after creating `erms`, wait 10 seconds and run `start.ps1` again |
+| `No API key for tenant ...` | Run `merged\setup_merged_jar.ps1` again (without the jar: section 8, step 1) |
+| Build: `PermissionError ... libpq.dll` or `psql.exe` | Something from `install\bin` is still open: close every psql window, stop PostgreSQL, run `build.bat` again |
+| Build: `Failed to load Visual Studio environment` | Wrong `vcvars64.bat` path, see section 1 |
+| `postgres.exe` or `psql.exe` ends with `0xC0000135` | DLLs missing: wrong Strawberry Perl path in `build.bat` |
+| `could not open extension control file ... pgcrypto` | Built without OpenSSL, see section 2 |
+| The AM stops with `Could not get Connection` | Start PostgreSQL first |
+| `oauth_tokens is missing` | Run `merged\05_oauth.sql` on `erms` |
+| `NOT ALLOWED` where you expect a value | Nobody of that tenant with that type is signed in. The `[ERMS_DECRYPT]` lines in `data\server.log` say why |
+| WARNING `could not get the asset values from AM` in `server.log` | Harmless: the keys come with the login delivery |
+| WARNING `AM refused ... (HTTP 401)` | Wrong `admin_password` or `api_key.<tenant_id>` in `data\am_client.conf` |
+| The matrix must change in the AM | Stop the jar, run `asset-access-handoff\sql\reset_database.sql` as `postgres`, start it, remove the `api_key.*` lines from `am_client.conf`, run `setup_merged_jar.ps1` |
 
-More detail: `login-server\OAUTH_ARCHITECTURE.md`.
+Logs: `data\server.log` (PostgreSQL), the login server's window, the AM's window.

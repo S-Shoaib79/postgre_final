@@ -1,0 +1,17 @@
+-- ============================================================================
+-- OPTIONAL, run by hand. Lets an employee's role be changed.
+--
+--   psql -U postgres -d erms -f allow_role_changes.sql      (safe to run again)
+--
+-- The client's schema forbids it ("Employee business role is immutable in this
+-- PoC", secure_erms/pack/baseline_schema.sql) and asks any design that allows
+-- it to replace that trigger and to handle the AM. The PostgreSQL hook does:
+-- on UPDATE employees SET role_id it sends the AM the new role
+-- (PUT /api/v1/users/{username}/role) and removes the signed-in user's keys
+-- that the new role does not grant. Needs the rebuilt postgres.exe.
+--
+-- Back to the client's rule:
+--   CREATE TRIGGER trg_employee_role_immutable BEFORE UPDATE OF role_id ON employees
+--       FOR EACH ROW EXECUTE FUNCTION reject_employee_role_change();
+-- ============================================================================
+DROP TRIGGER IF EXISTS trg_employee_role_immutable ON employees;

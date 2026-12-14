@@ -48,20 +48,23 @@ JOIN roles r ON r.role_name = v.role;
 COMMIT;
 
 -- User accounts, one per employee (tier 2) -> sent to AM.
--- Bob has not done his first login yet: PENDING_FIRST_LOGIN.
+-- No passwords here: the OAuth server has them. After loading, run
+--   python login-server/manage_users.py test-users
+-- which gives every user <First name>-pass-1 (hana.kim -> Hana-pass-1), and Bob,
+-- who has not done his first login yet, the temporary password Bob-temp-1.
 BEGIN;
 INSERT INTO user_accounts (user_id, tenant_id, employee_id, username, password_hash,
                            status, must_change_password, activated_on) VALUES
-    (4101, 1001, 3101, 'tara.admin',   'NOT-A-REAL-HASH', 'ACTIVE',              false, now()),
-    (4102, 1001, 3102, 'hugo.reyes',   'NOT-A-REAL-HASH', 'ACTIVE',              false, now()),
-    (4103, 1001, 3103, 'hana.kim',     'NOT-A-REAL-HASH', 'ACTIVE',              false, now()),
-    (4104, 1001, 3104, 'dan.okafor',   'NOT-A-REAL-HASH', 'ACTIVE',              false, now()),
-    (4105, 1001, 3105, 'pete.novak',   'NOT-A-REAL-HASH', 'ACTIVE',              false, now()),
-    (4106, 1001, 3106, 'alice.sharma', 'NOT-A-REAL-HASH', 'ACTIVE',              false, now()),
-    (4107, 1001, 3107, 'bob.lee',      'NOT-A-REAL-HASH', 'PENDING_FIRST_LOGIN', true,  NULL),
-    (4201, 1002, 3201, 'gina.morales', 'NOT-A-REAL-HASH', 'ACTIVE',              false, now()),
-    (4202, 1002, 3202, 'greg.walsh',   'NOT-A-REAL-HASH', 'ACTIVE',              false, now()),
-    (4203, 1002, 3203, 'carol.nguyen', 'NOT-A-REAL-HASH', 'ACTIVE',              false, now());
+    (4101, 1001, 3101, 'tara.admin',   'MANAGED-BY-OAUTH', 'ACTIVE',              false, now()),
+    (4102, 1001, 3102, 'hugo.reyes',   'MANAGED-BY-OAUTH', 'ACTIVE',              false, now()),
+    (4103, 1001, 3103, 'hana.kim',     'MANAGED-BY-OAUTH', 'ACTIVE',              false, now()),
+    (4104, 1001, 3104, 'dan.okafor',   'MANAGED-BY-OAUTH', 'ACTIVE',              false, now()),
+    (4105, 1001, 3105, 'pete.novak',   'MANAGED-BY-OAUTH', 'ACTIVE',              false, now()),
+    (4106, 1001, 3106, 'alice.sharma', 'MANAGED-BY-OAUTH', 'ACTIVE',              false, now()),
+    (4107, 1001, 3107, 'bob.lee',      'MANAGED-BY-OAUTH', 'PENDING_FIRST_LOGIN', true,  NULL),
+    (4201, 1002, 3201, 'gina.morales', 'MANAGED-BY-OAUTH', 'ACTIVE',              false, now()),
+    (4202, 1002, 3202, 'greg.walsh',   'MANAGED-BY-OAUTH', 'ACTIVE',              false, now()),
+    (4203, 1002, 3203, 'carol.nguyen', 'MANAGED-BY-OAUTH', 'ACTIVE',              false, now());
 COMMIT;
 
 BEGIN;

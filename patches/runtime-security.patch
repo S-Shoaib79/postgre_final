@@ -45,1437 +45,6 @@ index 771aba2a69f..065135ad94e 100644
  	return address;
  }
  
-diff --git a/src/backend/commands/meson.build b/src/backend/commands/meson.build
-index d4b224cb5b8..4a4d02dda04 100644
---- a/src/backend/commands/meson.build
-+++ b/src/backend/commands/meson.build
-@@ -18,6 +18,7 @@ backend_sources += files(
-   'dbcommands.c',
-   'define.c',
-   'discard.c',
-+  'discreet_metadata.c',
-   'dropcmds.c',
-   'event_trigger.c',
-   'explain.c',
-diff --git a/src/backend/commands/tablecmds.c b/src/backend/commands/tablecmds.c
-index 93ad49e59fd..68ef8bffd32 100644
---- a/src/backend/commands/tablecmds.c
-+++ b/src/backend/commands/tablecmds.c
-@@ -59,6 +59,7 @@
- #include "catalog/toasting.h"
- #include "commands/comment.h"
- #include "commands/defrem.h"
-+#include "commands/discreet_metadata.h"
- #include "commands/event_trigger.h"
- #include "commands/repack.h"
- #include "commands/sequence.h"
-@@ -1392,6 +1393,9 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
- 	 */
- 	relation_close(rel, NoLock);
- 
-+	/* Discreet metadata: write the table's asset records at commit */
-+	_PGS_Discreet_Metadata_Track(relationId);
-+
- 	return address;
- }
- 
-diff --git a/src/backend/executor/execMain.c b/src/backend/executor/execMain.c
-index 2519af9e778..39df3597e29 100644
---- a/src/backend/executor/execMain.c
-+++ b/src/backend/executor/execMain.c
-@@ -64,6 +64,18 @@
- #include "utils/partcache.h"
- #include "utils/rls.h"
- #include "utils/snapmgr.h"
-+/* #include "executor/discreet_hooks.h" -- R1 now lives in this file (see _PGS_Discreet_R1_Intercept) */
-+#include "utils/guc.h"
-+#include "utils/builtins.h"
-+#include "executor/cpp_logger.h"
-+#include "catalog/pg_type.h"
-+#include "executor/am_client.h"
-+#include "executor/spi.h"
-+#include "utils/memutils.h"
-+#include "executor/runtime_security.h"
-+
-+/* Runtime security: defined at the end of this file */
-+static void _PGS_RuntimeSecurity_StatementEnd(EState *estate);
- 
- 
- /* Hooks for plugins to get control in ExecutorStart/Run/Finish/End */
-@@ -344,6 +356,9 @@ standard_ExecutorRun(QueryDesc *queryDesc,
- 	if (queryDesc->query_instr)
- 		InstrStart(queryDesc->query_instr);
- 
-+	/* Discreet: logger hook, one line per table in the plan */
-+	/* Disabled (replaced by the in-file R1 hook): _PGS_Discreet_LogExecutorRun(queryDesc); */
-+
- 	/*
- 	 * extract information from the query descriptor and the query feature.
- 	 */
-@@ -459,6 +474,9 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
- 	MemoryContextSwitchTo(oldcontext);
- 
- 	estate->es_finished = true;
-+
-+	/* Runtime security: handle the tenant, user and role-asset rows written */
-+	_PGS_RuntimeSecurity_StatementEnd(estate);
- }
- 
- /* ----------------------------------------------------------------
-@@ -1702,6 +1720,239 @@ ExecCloseRangeTableRelations(EState *estate)
- 	}
- }
- 
-+/* 1. Helper to recursively find scan node types in the plan tree */
-+static NodeTag
-+_PGS_Discreet_FindScanNodeType(Plan *node)
-+{
-+	if (node == NULL)
-+		return T_Invalid;
-+
-+	switch (nodeTag(node))
-+	{
-+		case T_SeqScan:
-+		case T_IndexScan:
-+		case T_IndexOnlyScan:
-+		case T_BitmapHeapScan:
-+		case T_BitmapIndexScan:
-+		case T_SubqueryScan:
-+		case T_FunctionScan:
-+		case T_NestLoop:
-+		case T_HashJoin:
-+		case T_MergeJoin:
-+			return nodeTag(node);
-+		default:
-+			break;
-+	}
-+
-+	if (node->lefttree != NULL)
-+	{
-+		NodeTag tag = _PGS_Discreet_FindScanNodeType(node->lefttree);
-+		if (tag != T_Invalid)
-+			return tag;
-+	}
-+
-+	if (node->righttree != NULL)
-+	{
-+		NodeTag tag = _PGS_Discreet_FindScanNodeType(node->righttree);
-+		if (tag != T_Invalid)
-+			return tag;
-+	}
-+
-+	return T_Invalid;
-+}
-+
-+/* 2. Helper to map node tags to readable strings */
-+static const char *
-+_PGS_Discreet_GetScanTypeFromTag(NodeTag tag)
-+{
-+	switch (tag)
-+	{
-+		case T_SeqScan:
-+			return "Sequential Scan";
-+		case T_IndexScan:
-+			return "Index Scan";
-+		case T_IndexOnlyScan:
-+			return "Index-Only Scan";
-+		case T_BitmapHeapScan:
-+			return "Bitmap Heap Scan";
-+		case T_BitmapIndexScan:
-+			return "Bitmap Index Scan";
-+		case T_SubqueryScan:
-+			return "Subquery Scan";
-+		case T_NestLoop:
-+			return "Nested Loop Join";
-+		case T_HashJoin:
-+			return "Hash Join";
-+		case T_MergeJoin:
-+			return "Merge Join";
-+		default:
-+			return "Projected / Execution Root";
-+	}
-+}
-+
-+/* 3. Main Interception Function */
-+
-+static void
-+_PGS_Discreet_R1_Intercept(QueryDesc *queryDesc, TupleTableSlot *slot, uint64 row_num)
-+{
-+    TupleDesc tupdesc = slot->tts_tupleDescriptor;
-+    PlannedStmt *stmt = queryDesc != NULL ? queryDesc->plannedstmt : NULL;
-+    StringInfoData buf;
-+    StringInfoData tables_buf;
-+    int i;
-+    const char *app_user = NULL;
-+    const char *tenant = NULL;
-+    const char *req_id = NULL;
-+    const char *scan_type = "Unknown Scan";
-+
-+    initStringInfo(&buf);
-+    initStringInfo(&tables_buf);
-+
-+    /* Determine scan/join type from plan tree traversal */
-+    if (stmt != NULL && stmt->planTree != NULL)
-+    {
-+        NodeTag scan_tag = _PGS_Discreet_FindScanNodeType(stmt->planTree);
-+        scan_type = _PGS_Discreet_GetScanTypeFromTag(scan_tag);
-+    }
-+
-+    /* Retrieve application identity and request metadata */
-+    app_user = GetConfigOption("discreet.app_user", true, false);
-+    tenant = GetConfigOption("discreet.tenant", true, false);
-+    req_id = GetConfigOption("discreet.request_id", true, false);
-+
-+    /* Determine target relation(s) from query plan */
-+    if (stmt != NULL && stmt->relationOids != NIL)
-+    {
-+        ListCell *lc;
-+        bool first = true;
-+
-+        foreach(lc, stmt->relationOids)
-+        {
-+            Oid relOid = lfirst_oid(lc);
-+            char *rname = get_rel_name(relOid);
-+
-+            if (!first)
-+                appendStringInfoString(&tables_buf, ", ");
-+
-+            appendStringInfo(&tables_buf, "%s (OID: %u)",
-+                             rname ? rname : "unknown",
-+                             (unsigned int) relOid);
-+
-+            first = false;
-+
-+            if (rname != NULL)
-+                pfree(rname);
-+        }
-+    }
-+    else
-+    {
-+        appendStringInfoString(&tables_buf, "(Virtual/Expression)");
-+    }
-+
-+    /* Ensure all slot attributes are available */
-+    slot_getallattrs(slot);
-+
-+    /* Build row-level log header */
-+    appendStringInfo(&buf,
-+                     "[DISCREET_R1] READ row %llu | Scan Type: %s | Table: %s",
-+                     (unsigned long long) row_num,
-+                     scan_type,
-+                     tables_buf.data);
-+
-+    /* Log each column's actual value */
-+    for (i = 0; i < tupdesc->natts; i++)
-+    {
-+        Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
-+        bool isnull = slot->tts_isnull[i];
-+        char *typname = format_type_be(attr->atttypid);
-+        char *value_str;
-+
-+        if (isnull)
-+        {
-+            value_str = pstrdup("NULL");
-+        }
-+        else
-+        {
-+            Oid typoutput;
-+            bool typisvarlena;
-+
-+            getTypeOutputInfo(attr->atttypid, &typoutput, &typisvarlena);
-+
-+            value_str = OidOutputFunctionCall(
-+                typoutput,
-+                slot->tts_values[i]
-+            );
-+        }
-+
-+        /* Log BEFORE_READ only */
-+        if (app_user != NULL && app_user[0] != '\0')
-+        {
-+            ereport(LOG,
-+                    (errmsg("[DISCREET_R1] READ_OP\n"
-+                            "table: %s\n"
-+                            "attnum: %d\n"
-+                            "attribute: %s\n"
-+                            "type: %s\n"
-+                            "value: %s\n"
-+                            "app_user: %s\n"
-+                            "tenant: %s\n"
-+                            "request_id: %s\n"
-+                            "validated: true",
-+                            tables_buf.data,
-+                            i + 1,
-+                            NameStr(attr->attname),
-+                            typname,
-+                            value_str,
-+                            app_user,
-+                            tenant ? tenant : "none",
-+                            req_id ? req_id : "none")));
-+        }
-+        else
-+        {
-+            ereport(LOG,
-+                    (errmsg("[DISCREET_R1] READ_OP\n"
-+                            "table: %s\n"
-+                            "attnum: %d\n"
-+                            "attribute: %s\n"
-+                            "type: %s\n"
-+                            "value: %s\n"
-+                            "validated: false",
-+                            tables_buf.data,
-+                            i + 1,
-+                            NameStr(attr->attname),
-+                            typname,
-+                            value_str)));
-+        }
-+
-+        /* Free allocated strings */
-+        if (value_str != NULL)
-+            pfree(value_str);
-+
-+        pfree(typname);
-+    }
-+
-+    /* Append application identity to the row-level log */
-+    if (app_user != NULL && app_user[0] != '\0')
-+    {
-+        appendStringInfo(&buf,
-+                         " | app_user: %s | tenant: %s | request_id: %s | validated: true",
-+                         app_user,
-+                         tenant ? tenant : "none",
-+                         req_id ? req_id : "none");
-+    }
-+    else
-+    {
-+        appendStringInfoString(&buf, " | validated: false");
-+    }
-+
-+    /* Write row-level log */
-+    elog(LOG, "%s", buf.data);
-+
-+    /* Release buffers */
-+    pfree(buf.data);
-+    pfree(tables_buf.data);
-+}
-+
- /* ----------------------------------------------------------------
-  *		ExecutePlan
-  *
-@@ -1789,6 +2040,18 @@ ExecutePlan(QueryDesc *queryDesc,
- 		 */
- 		if (sendTuples)
- 		{
-+			/* Discreet R1: inspect the result row before it is sent, then the C++ logger */
-+			/* Disabled (hooks off):
-+			if (slot && !TupIsNull(slot))
-+			{
-+				_PGS_Discreet_R1_Intercept(queryDesc, slot, current_tuple_count + 1);
-+				_PGS_myCppFunction((int) (current_tuple_count + 1));
-+			}
-+			*/
-+
-+			/* Discreet R1: return integer columns -10, as the client wrote them */
-+			/* Disabled (integer shift off): _PGS_Discreet_R1_Unshift(queryDesc, slot, current_tuple_count + 1); */
-+
- 			/*
- 			 * If we are not able to send the tuple, we assume the destination
- 			 * has closed and no more tuples can be sent. If that's the case,
-@@ -3296,3 +3559,617 @@ EvalPlanQualEnd(EPQState *epqstate)
- 	epqstate->relsubs_done = NULL;
- 	epqstate->relsubs_blocked = NULL;
- }
-+
-+/* ----------------------------------------------------------------
-+ *	   Runtime security: handle the caught rows, send to AM
-+ *
-+ * The tables are the Secure-ERMS ones (merged/01_schema.sql).
-+ * nodeModifyTable.c catches their rows (_PGS_RuntimeSecurity_CaptureRow);
-+ * at the end of each statement standard_ExecutorFinish() calls
-+ * _PGS_RuntimeSecurity_StatementEnd(), which reads the rows back with SPI
-+ * and:
-+ *
-+ *	INSERT INTO tenants              queues the tenant for AM
-+ *	INSERT INTO user_accounts        queues the user for AM (username, role
-+ *	                                 from employees -> roles, display name)
-+ *	UPDATE ... SET login_status = 1  login, if the account and its tenant
-+ *	                                 are ACTIVE: user_asset_map gets a row per
-+ *	                                 protected type the role may use
-+ *	                                 (role_protected_type_permissions) and
-+ *	                                 asset_key = the 32-byte key AM returns
-+ *	UPDATE ... SET login_status = 0, or an account that is not ACTIVE
-+ *	                                 logout: the user's asset keys are removed
-+ *	UPDATE tenants SET status        a DISABLED tenant: every key of its users
-+ *	                                 is removed
-+ *	role / protected-type tables changed
-+ *	                                 queues the whole matrix for AM
-+ *
-+ * The queue is sent when the transaction commits, so a rolled-back
-+ * statement or savepoint sends nothing.  The HTTP calls are in
-+ * am_client.cpp.
-+ * ----------------------------------------------------------------
-+ */
-+
-+/*
-+ * asset_key in user_asset_map: a 32-byte key, base64 (44 characters: 43
-+ * and one '='). AM values of any other size are not stored.
-+ */
-+#define RSC_KEY_BYTES 32
-+#define RSC_KEY_PATTERN "^[A-Za-z0-9+/]{43}=$"
-+
-+/* A row caught in ExecModifyTable, handled at the end of its statement */
-+typedef struct RscEvent
-+{
-+	RscEventKind kind;
-+	EState	   *estate;			/* statement that wrote the row */
-+	int			nestlevel;		/* (sub)transaction that wrote it */
-+	char	   *schema;			/* schema of the table written */
-+	int64		id;				/* tenant_id or user_id */
-+} RscEvent;
-+
-+/* A call to AM, made when the transaction commits */
-+typedef struct RscSend
-+{
-+	int			nestlevel;
-+	const char *endpoint;		/* "tenants", "users" or "roles" */
-+	int64		tenant_id;		/* picks the API key; 0 = default key */
-+	char	   *body;
-+} RscSend;
-+
-+/* Both lists live in TopTransactionContext */
-+static List *pending_events = NIL;
-+static List *pending_sends = NIL;
-+static bool callbacks_registered = false;
-+static bool rsc_busy = false;	/* running our own SPI queries */
-+
-+static void _PGS_rsc_xact_callback(XactEvent event, void *arg);
-+static void _PGS_rsc_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
-+								 SubTransactionId parentSubid, void *arg);
-+
-+/*
-+ * Called by _PGS_RuntimeSecurity_CaptureRow() (nodeModifyTable.c) for each row of
-+ * the tenant, user and role-asset tables: remember it until the end of its
-+ * statement.  The events live in TopTransactionContext.
-+ */
-+void
-+_PGS_RuntimeSecurity_AddEvent(RscEventKind kind, EState *estate, Relation rel, int64 id)
-+{
-+	MemoryContext oldcxt;
-+	RscEvent   *ev;
-+
-+	if (rsc_busy)				/* our own SPI queries */
-+		return;
-+
-+	if (kind == RSC_MATRIX_CHANGED)
-+	{
-+		ListCell   *lc;
-+
-+		/* One matrix event per statement is enough */
-+		foreach(lc, pending_events)
-+		{
-+			RscEvent   *e = (RscEvent *) lfirst(lc);
-+
-+			if (e->kind == RSC_MATRIX_CHANGED && e->estate == estate)
-+				return;
-+		}
-+	}
-+
-+	if (!callbacks_registered)
-+	{
-+		RegisterXactCallback(_PGS_rsc_xact_callback, NULL);
-+		RegisterSubXactCallback(_PGS_rsc_subxact_callback, NULL);
-+		callbacks_registered = true;
-+	}
-+
-+	oldcxt = MemoryContextSwitchTo(TopTransactionContext);
-+	ev = palloc(sizeof(RscEvent));
-+	ev->kind = kind;
-+	ev->estate = estate;
-+	ev->nestlevel = GetCurrentTransactionNestLevel();
-+	ev->schema = get_namespace_name(RelationGetNamespace(rel));
-+	ev->id = id;
-+	pending_events = lappend(pending_events, ev);
-+	MemoryContextSwitchTo(oldcxt);
-+}
-+
-+/* ---------------------------------------------------------------- SPI */
-+
-+/* Run a query with $1 = id (bigint) and, if given, $2 = arg (text) */
-+static uint64
-+_PGS_rsc_exec(const char *sql, int64 id, const char *arg)
-+{
-+	Oid			types[2] = {INT8OID, TEXTOID};
-+	Datum		values[2];
-+	int			ret;
-+
-+	values[0] = Int64GetDatum(id);
-+	if (arg != NULL)
-+		values[1] = CStringGetTextDatum(arg);
-+
-+	ret = SPI_execute_with_args(sql, arg != NULL ? 2 : 1, types, values,
-+								NULL, false, 0);
-+	if (ret < 0)
-+		elog(ERROR, "runtime security: query failed (%s): %s",
-+			 SPI_result_code_string(ret), sql);
-+	return SPI_processed;
-+}
-+
-+/* Column col (1-based) of the first result row, NULL if it is null */
-+static char *
-+_PGS_rsc_value(int col)
-+{
-+	return SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, col);
-+}
-+
-+/* Queue a call to AM for commit */
-+static void
-+_PGS_rsc_queue_send(const char *endpoint, int64 tenant_id, const char *body)
-+{
-+	MemoryContext oldcxt = MemoryContextSwitchTo(TopTransactionContext);
-+	RscSend    *s;
-+
-+	/* The matrix is sent whole, so only its latest version is kept */
-+	if (strcmp(endpoint, "roles") == 0)
-+	{
-+		List	   *keep = NIL;
-+		ListCell   *lc;
-+
-+		foreach(lc, pending_sends)
-+		{
-+			RscSend    *old = (RscSend *) lfirst(lc);
-+
-+			if (strcmp(old->endpoint, "roles") != 0)
-+				keep = lappend(keep, old);
-+		}
-+		pending_sends = keep;
-+	}
-+
-+	s = palloc(sizeof(RscSend));
-+	s->nestlevel = GetCurrentTransactionNestLevel();
-+	s->endpoint = endpoint;
-+	s->tenant_id = tenant_id;
-+	s->body = pstrdup(body);
-+	pending_sends = lappend(pending_sends, s);
-+	MemoryContextSwitchTo(oldcxt);
-+}
-+
-+/* ------------------------------------------------------- login / logout */
-+
-+/*
-+ * A protected type the user's role may use: any S/I/U/D permission in
-+ * role_protected_type_permissions.  The role is the employee's
-+ * (user_accounts -> employees -> role_id).  Format with the schema 4 times.
-+ */
-+#define RSC_USER_TYPES \
-+	"SELECT u.tenant_id, u.user_id, p.type_id FROM %s.user_accounts u" \
-+	" JOIN %s.employees e ON e.tenant_id = u.tenant_id" \
-+	"  AND e.employee_id = u.employee_id" \
-+	" JOIN %s.role_protected_type_permissions p ON p.role_id = e.role_id" \
-+	" JOIN %s.protected_type_catalog c ON c.type_id = p.type_id" \
-+	" WHERE u.user_id = $1" \
-+	" AND (p.can_select OR p.can_insert OR p.can_update OR p.can_delete)"
-+
-+/*
-+ * Login (login_status 1, account and tenant ACTIVE): user_asset_map gets a
-+ * row per protected type of the user's role, and asset_key = the value AM
-+ * returns for that type.
-+ */
-+static void
-+_PGS_rsc_login(const char *q, int64 user_id, int64 tenant_id, const char *username)
-+{
-+	char	   *response = NULL;
-+	char		errbuf[256];
-+	int			status;
-+	uint64		n;
-+	uint64		bad;
-+
-+	/* Types the role no longer grants */
-+	_PGS_rsc_exec(psprintf("DELETE FROM %s.user_asset_map k "
-+					  "WHERE k.user_id = $1 AND k.type_id NOT IN ("
-+					  "SELECT t.type_id FROM (" RSC_USER_TYPES ") t)",
-+					  q, q, q, q, q), user_id, NULL);
-+	/* A row per type of the role */
-+	_PGS_rsc_exec(psprintf("INSERT INTO %s.user_asset_map (tenant_id, user_id, type_id) "
-+					  RSC_USER_TYPES " ON CONFLICT (user_id, type_id) DO NOTHING",
-+					  q, q, q, q, q), user_id, NULL);
-+	/* No key from an earlier session survives */
-+	_PGS_rsc_exec(psprintf("UPDATE %s.user_asset_map SET asset_key = NULL "
-+					  "WHERE user_id = $1 AND asset_key IS NOT NULL", q),
-+			 user_id, NULL);
-+
-+	status = _PGS_AmClient_Call("user_assets", username, tenant_id, NULL,
-+						   &response, errbuf, sizeof(errbuf));
-+	if (status == 0)
-+	{
-+		ereport(LOG,
-+				(errmsg("runtime security: login of user %lld: AM is not configured (am_client.conf), no asset keys stored",
-+						(long long) user_id)));
-+		_PGS_AmClient_Free(response);
-+		return;
-+	}
-+	if (status != 200 || response == NULL)
-+	{
-+		ereport(WARNING,
-+				(errmsg("runtime security: login of user %lld: could not get the asset values from AM",
-+						(long long) user_id),
-+				 status < 0 ? errdetail("%s", errbuf) :
-+				 errdetail("AM answered HTTP %d.", status)));
-+		_PGS_AmClient_Free(response);
-+		return;
-+	}
-+
-+	/* PostgreSQL parses AM's JSON: data.assets[] {name, value} */
-+	_PGS_rsc_exec("SELECT 1 WHERE pg_input_is_valid($2, 'jsonb')", user_id, response);
-+	if (SPI_processed == 0)
-+	{
-+		ereport(WARNING,
-+				(errmsg("runtime security: login of user %lld: AM's answer is not valid JSON",
-+						(long long) user_id)));
-+		_PGS_AmClient_Free(response);
-+		return;
-+	}
-+	/* AM names each asset by its protected type id (A01 ...) */
-+	n = _PGS_rsc_exec(psprintf("UPDATE %s.user_asset_map k SET asset_key = a.value "
-+						  "FROM jsonb_to_recordset("
-+						  " CASE WHEN jsonb_typeof($2::jsonb #> '{data,assets}') = 'array'"
-+						  " THEN $2::jsonb #> '{data,assets}' ELSE '[]' END)"
-+						  " AS a(name text, value text) "
-+						  "WHERE k.user_id = $1 AND k.type_id = a.name"
-+						  " AND a.value ~ '" RSC_KEY_PATTERN "'",
-+						  q), user_id, response);
-+	/* Values AM sent that are not a 32-byte key: refused, not truncated */
-+	bad = _PGS_rsc_exec("SELECT 1 FROM jsonb_to_recordset("
-+						 " CASE WHEN jsonb_typeof($2::jsonb #> '{data,assets}') = 'array'"
-+						 " THEN $2::jsonb #> '{data,assets}' ELSE '[]' END)"
-+						 " AS a(name text, value text) "
-+						 "WHERE a.value IS NOT NULL"
-+						 " AND a.value !~ '" RSC_KEY_PATTERN "'", user_id, response);
-+	_PGS_AmClient_Free(response);
-+	if (bad > 0)
-+		ereport(WARNING,
-+				(errmsg("runtime security: login of user %lld: %llu asset values from AM are not %d-byte keys, not stored",
-+						(long long) user_id, (unsigned long long) bad, RSC_KEY_BYTES)));
-+
-+	ereport(LOG,
-+			(errmsg("runtime security: login of user %lld: %llu asset keys stored",
-+					(long long) user_id, (unsigned long long) n)));
-+}
-+
-+/* Logout (login_status 0, or the account is no longer ACTIVE): remove keys */
-+static void
-+_PGS_rsc_logout(const char *q, int64 user_id)
-+{
-+	uint64		n;
-+
-+	n = _PGS_rsc_exec(psprintf("UPDATE %s.user_asset_map SET asset_key = NULL "
-+						  "WHERE user_id = $1 AND asset_key IS NOT NULL", q),
-+				 user_id, NULL);
-+	ereport(LOG,
-+			(errmsg("runtime security: logout of user %lld: %llu asset keys removed",
-+					(long long) user_id, (unsigned long long) n)));
-+}
-+
-+/* --------------------------------------------------------------- events */
-+
-+/*
-+ * A new tenant in the shape of AM's POST /api/admin/tenants: its slug (the
-+ * org code in lower case) and name.  The AM client adds the tenant's first
-+ * admin from am_client.conf.
-+ */
-+static void
-+_PGS_rsc_tenant_created(const char *q, int64 tenant_id)
-+{
-+	if (_PGS_rsc_exec(psprintf("SELECT json_build_object("
-+						  "'slug', lower(org_code), 'name', org_name)::text "
-+						  "FROM %s.tenants WHERE tenant_id = $1", q),
-+				 tenant_id, NULL) == 0)
-+		return;					/* not inserted after all (ON CONFLICT) */
-+	_PGS_rsc_queue_send("tenants", tenant_id, _PGS_rsc_value(1));
-+}
-+
-+/* A tenant set to DISABLED: none of its users keeps an asset key */
-+static void
-+_PGS_rsc_tenant_status(const char *q, int64 tenant_id)
-+{
-+	uint64		n;
-+
-+	if (_PGS_rsc_exec(psprintf("SELECT status FROM %s.tenants WHERE tenant_id = $1", q),
-+				 tenant_id, NULL) == 0 ||
-+		strcmp(_PGS_rsc_value(1), "ACTIVE") == 0)
-+		return;
-+	n = _PGS_rsc_exec(psprintf("UPDATE %s.user_asset_map SET asset_key = NULL "
-+						  "WHERE tenant_id = $1 AND asset_key IS NOT NULL", q),
-+				 tenant_id, NULL);
-+	ereport(LOG,
-+			(errmsg("runtime security: tenant %lld is not ACTIVE: %llu asset keys removed",
-+					(long long) tenant_id, (unsigned long long) n)));
-+}
-+
-+static void
-+_PGS_rsc_user_created(const char *q, int64 user_id)
-+{
-+	int64		tenant_id;
-+
-+	if (_PGS_rsc_exec(psprintf("SELECT json_build_object("
-+						  "'username', u.username, 'role', r.role_name,"
-+						  " 'displayName', e.first_name || ' ' || e.last_name)::text,"
-+						  " u.tenant_id, u.login_status "
-+						  "FROM %s.user_accounts u"
-+						  " JOIN %s.employees e ON e.tenant_id = u.tenant_id"
-+						  "  AND e.employee_id = u.employee_id"
-+						  " LEFT JOIN %s.roles r ON r.role_id = e.role_id "
-+						  "WHERE u.user_id = $1", q, q, q),
-+				 user_id, NULL) == 0)
-+		return;
-+	tenant_id = pg_strtoint64(_PGS_rsc_value(2));
-+	_PGS_rsc_queue_send("users", tenant_id, _PGS_rsc_value(1));
-+
-+	/*
-+	 * AM only knows the user after commit, so a user created already logged
-+	 * in gets the map rows now and the keys at the next login.
-+	 */
-+	if (strcmp(_PGS_rsc_value(3), "1") == 0)
-+	{
-+		_PGS_rsc_exec(psprintf("INSERT INTO %s.user_asset_map (tenant_id, user_id, type_id) "
-+						  RSC_USER_TYPES " ON CONFLICT (user_id, type_id) DO NOTHING",
-+						  q, q, q, q, q), user_id, NULL);
-+		ereport(NOTICE,
-+				(errmsg("runtime security: user %lld was created with login_status 1; asset keys are stored at the next login",
-+						(long long) user_id)));
-+	}
-+}
-+
-+static void
-+_PGS_rsc_user_status(const char *q, int64 user_id)
-+{
-+	bool		logged_in;
-+	bool		active;
-+	int64		tenant_id;
-+	char	   *username;
-+
-+	if (_PGS_rsc_exec(psprintf("SELECT u.login_status, u.tenant_id, u.username,"
-+						  " (u.status = 'ACTIVE' AND t.status = 'ACTIVE')::text "
-+						  "FROM %s.user_accounts u"
-+						  " JOIN %s.tenants t ON t.tenant_id = u.tenant_id "
-+						  "WHERE u.user_id = $1", q, q),
-+				 user_id, NULL) == 0)
-+		return;
-+	logged_in = strcmp(_PGS_rsc_value(1), "1") == 0;
-+	tenant_id = pg_strtoint64(_PGS_rsc_value(2));
-+	username = _PGS_rsc_value(3);
-+	active = strcmp(_PGS_rsc_value(4), "true") == 0;
-+
-+	if (logged_in && active)
-+		_PGS_rsc_login(q, user_id, tenant_id, username);
-+	else
-+	{
-+		if (logged_in)
-+			ereport(WARNING,
-+					(errmsg("runtime security: user %lld is logged in but the account or its tenant is not ACTIVE; no asset keys",
-+							(long long) user_id)));
-+		_PGS_rsc_logout(q, user_id);
-+	}
-+}
-+
-+/*
-+ * The role / protected-type matrix in the shape of AM's role/asset map
-+ * (POST /api/admin/role-asset-map): each role name with the protected type
-+ * ids (A01 ...) it may use, [] for none.  The S/I/U/D permissions stay in
-+ * role_protected_type_permissions; AM is not sent them.
-+ */
-+static void
-+_PGS_rsc_matrix_changed(const char *q)
-+{
-+	_PGS_rsc_exec(psprintf("SELECT coalesce(json_object_agg(r.role_name,"
-+					  "  coalesce((SELECT json_agg(p.type_id ORDER BY p.type_id)"
-+					  "    FROM %s.role_protected_type_permissions p"
-+					  "    JOIN %s.protected_type_catalog c ON c.type_id = p.type_id"
-+					  "    WHERE p.role_id = r.role_id"
-+					  "    AND (p.can_select OR p.can_insert OR p.can_update OR p.can_delete)), '[]')"
-+					  " ORDER BY r.role_id), '{}')::text "
-+					  "FROM %s.roles r",
-+					  q, q, q), 0, NULL);
-+	_PGS_rsc_queue_send("roles", 0, _PGS_rsc_value(1));
-+}
-+
-+static void
-+_PGS_rsc_process(List *events)
-+{
-+	ListCell   *lc;
-+
-+	rsc_busy = true;
-+	PG_TRY();
-+	{
-+		if (SPI_connect() != SPI_OK_CONNECT)
-+			elog(ERROR, "runtime security: SPI_connect failed");
-+
-+		foreach(lc, events)
-+		{
-+			RscEvent   *ev = (RscEvent *) lfirst(lc);
-+			const char *q = quote_identifier(ev->schema);
-+
-+			switch (ev->kind)
-+			{
-+				case RSC_TENANT_CREATED:
-+					_PGS_rsc_tenant_created(q, ev->id);
-+					break;
-+				case RSC_USER_CREATED:
-+					_PGS_rsc_user_created(q, ev->id);
-+					break;
-+				case RSC_USER_STATUS:
-+					_PGS_rsc_user_status(q, ev->id);
-+					break;
-+				case RSC_MATRIX_CHANGED:
-+					_PGS_rsc_matrix_changed(q);
-+					break;
-+				case RSC_TENANT_STATUS:
-+					_PGS_rsc_tenant_status(q, ev->id);
-+					break;
-+			}
-+		}
-+
-+		SPI_finish();
-+	}
-+	PG_FINALLY();
-+	{
-+		rsc_busy = false;
-+	}
-+	PG_END_TRY();
-+}
-+
-+/*
-+ * Called by standard_ExecutorFinish(): handle the rows this statement
-+ * caught.
-+ */
-+static void
-+_PGS_RuntimeSecurity_StatementEnd(EState *estate)
-+{
-+	List	   *mine = NIL;
-+	List	   *rest = NIL;
-+	ListCell   *lc;
-+	MemoryContext oldcxt;
-+
-+	if (pending_events == NIL || rsc_busy)
-+		return;
-+
-+	oldcxt = MemoryContextSwitchTo(TopTransactionContext);
-+	foreach(lc, pending_events)
-+	{
-+		RscEvent   *ev = (RscEvent *) lfirst(lc);
-+
-+		if (ev->estate == estate)
-+			mine = lappend(mine, ev);
-+		else
-+			rest = lappend(rest, ev);
-+	}
-+	MemoryContextSwitchTo(oldcxt);
-+
-+	if (mine == NIL)
-+		return;
-+	pending_events = rest;
-+	_PGS_rsc_process(mine);
-+}
-+
-+/* ------------------------------------------------------------- commit */
-+
-+static void
-+_PGS_rsc_send_all(void)
-+{
-+	ListCell   *lc;
-+
-+	foreach(lc, pending_sends)
-+	{
-+		RscSend    *s = (RscSend *) lfirst(lc);
-+		char	   *response = NULL;
-+		char		errbuf[256];
-+		int			status;
-+
-+		status = _PGS_AmClient_Call(s->endpoint, NULL, s->tenant_id, s->body,
-+							   &response, errbuf, sizeof(errbuf));
-+		if (status == 0)
-+			ereport(LOG,
-+					(errmsg("runtime security: AM is not configured (am_client.conf); %s payload written to am_outbox.jsonl",
-+							s->endpoint)));
-+		else if (status < 0)
-+			ereport(WARNING,
-+					(errmsg("runtime security: could not send %s to AM: %s",
-+							s->endpoint, errbuf)));
-+		else if (status >= 200 && status < 300)
-+			ereport(LOG,
-+					(errmsg("runtime security: sent %s to AM (HTTP %d)",
-+							s->endpoint, status)));
-+		else
-+			ereport(WARNING,
-+					(errmsg("runtime security: AM refused %s (HTTP %d): %.300s",
-+							s->endpoint, status, response ? response : "")));
-+		_PGS_AmClient_Free(response);
-+	}
-+}
-+
-+static void
-+_PGS_rsc_xact_callback(XactEvent event, void *arg)
-+{
-+	switch (event)
-+	{
-+		case XACT_EVENT_PRE_COMMIT:
-+			/* Rows whose statement did not reach ExecutorFinish */
-+			if (pending_events != NIL)
-+			{
-+				List	   *events = pending_events;
-+
-+				pending_events = NIL;
-+				_PGS_rsc_process(events);
-+			}
-+			break;
-+		case XACT_EVENT_COMMIT:
-+			_PGS_rsc_send_all();
-+			pending_events = NIL;
-+			pending_sends = NIL;
-+			break;
-+		case XACT_EVENT_PREPARE:
-+			if (pending_sends != NIL)
-+				ereport(WARNING,
-+						(errmsg("runtime security: nothing is sent to AM for a prepared transaction")));
-+			pending_events = NIL;
-+			pending_sends = NIL;
-+			break;
-+		case XACT_EVENT_ABORT:
-+		case XACT_EVENT_PARALLEL_ABORT:
-+			pending_events = NIL;
-+			pending_sends = NIL;
-+			rsc_busy = false;
-+			break;
-+		default:
-+			break;
-+	}
-+}
-+
-+/*
-+ * A rolled-back savepoint forgets what it caught; a released one hands it
-+ * to its parent.
-+ */
-+static void
-+_PGS_rsc_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
-+					 SubTransactionId parentSubid, void *arg)
-+{
-+	int			level = GetCurrentTransactionNestLevel();
-+	List	   *events = NIL;
-+	List	   *sends = NIL;
-+	ListCell   *lc;
-+	MemoryContext oldcxt;
-+
-+	if (event != SUBXACT_EVENT_ABORT_SUB && event != SUBXACT_EVENT_COMMIT_SUB)
-+		return;
-+
-+	oldcxt = MemoryContextSwitchTo(TopTransactionContext);
-+	foreach(lc, pending_events)
-+	{
-+		RscEvent   *ev = (RscEvent *) lfirst(lc);
-+
-+		if (ev->nestlevel < level)
-+			events = lappend(events, ev);
-+		else if (event == SUBXACT_EVENT_COMMIT_SUB)
-+		{
-+			ev->nestlevel = level - 1;
-+			events = lappend(events, ev);
-+		}
-+	}
-+	foreach(lc, pending_sends)
-+	{
-+		RscSend    *s = (RscSend *) lfirst(lc);
-+
-+		if (s->nestlevel < level)
-+			sends = lappend(sends, s);
-+		else if (event == SUBXACT_EVENT_COMMIT_SUB)
-+		{
-+			s->nestlevel = level - 1;
-+			sends = lappend(sends, s);
-+		}
-+	}
-+	MemoryContextSwitchTo(oldcxt);
-+
-+	pending_events = events;
-+	pending_sends = sends;
-+	if (event == SUBXACT_EVENT_ABORT_SUB)
-+		rsc_busy = false;
-+}
-diff --git a/src/backend/executor/meson.build b/src/backend/executor/meson.build
-index dc45be0b2ce..dd2a1444f6c 100644
---- a/src/backend/executor/meson.build
-+++ b/src/backend/executor/meson.build
-@@ -9,6 +9,10 @@ backend_sources += files(
-   'execGrouping.c',
-   'execIndexing.c',
-   'execJunk.c',
-+  'discreet_hooks.c',
-+  'cpp_logger.cpp',
-+  # runtime_security.c is folded into execMain.c and nodeModifyTable.c
-+  'am_client.cpp',
-   'execMain.c',
-   'execParallel.c',
-   'execPartition.c',
-diff --git a/src/backend/executor/nodeModifyTable.c b/src/backend/executor/nodeModifyTable.c
-index 558ceece9bb..be6d115f1da 100644
---- a/src/backend/executor/nodeModifyTable.c
-+++ b/src/backend/executor/nodeModifyTable.c
-@@ -75,6 +75,13 @@
- #include "utils/injection_point.h"
- #include "utils/rel.h"
- #include "utils/snapmgr.h"
-+/* #include "executor/discreet_hooks.h" -- W1 now lives in this file (see Write hooks) */
-+#include "utils/guc.h"
-+#include "utils/lsyscache.h"
-+#include "catalog/pg_type.h"
-+#include "access/sysattr.h"
-+#include "parser/parse_relation.h"
-+#include "executor/runtime_security.h"
- 
- 
- typedef struct MTTargetRelLookup
-@@ -898,6 +905,13 @@ ExecInsert(ModifyTableContext *context,
- 
- 	resultRelationDesc = resultRelInfo->ri_RelationDesc;
- 
-+	/* Discreet: logger hook, and W1 on the row as received */
-+	/* Disabled (W1 now runs in ExecModifyTable):
-+	_PGS_LogExecutorTableInfo("ExecInsert",
-+						 RelationGetRelid(resultRelationDesc),
-+						 RelationGetRelationName(resultRelationDesc));
-+	_PGS_Discreet_W1_Insert(resultRelationDesc, slot, "entry"); */
-+
- 	/*
- 	 * Open the table's indexes, if we have not done so already, so that we
- 	 * can add new index entries for the inserted tuple.
-@@ -1118,6 +1132,12 @@ ExecInsert(ModifyTableContext *context,
- 			  resultRelInfo->ri_TrigDesc->trig_insert_before_row)))
- 			ExecPartitionCheck(resultRelInfo, slot, estate, true);
- 
-+		/* Discreet W1: store integer columns +10, so "final" logs the shifted row */
-+		/* Disabled (integer shift off): _PGS_Discreet_W1_ShiftInsert(mtstate, resultRelInfo, slot); */
-+
-+		/* Discreet W1: the final row, just before heap and index insertion */
-+		/* Disabled (W1 now runs in ExecModifyTable): _PGS_Discreet_W1_Insert(resultRelationDesc, slot, "final"); */
-+
- 		if (onconflict != ONCONFLICT_NONE && resultRelInfo->ri_NumIndices > 0)
- 		{
- 			/* Perform a speculative insertion. */
-@@ -1632,6 +1652,13 @@ ExecDelete(ModifyTableContext *context,
- 							epqreturnslot, tmresult))
- 		return NULL;
- 
-+	/* Discreet: logger hook, and W1 on the row being deleted */
-+	/* Disabled (not in the new W1 hooks):
-+	_PGS_LogExecutorTableInfo("ExecDelete",
-+						 RelationGetRelid(resultRelationDesc),
-+						 RelationGetRelationName(resultRelationDesc));
-+	_PGS_Discreet_W1_Delete(resultRelationDesc, tupleid); */
-+
- 	/* INSTEAD OF ROW DELETE Triggers */
- 	if (resultRelInfo->ri_TrigDesc &&
- 		resultRelInfo->ri_TrigDesc->trig_delete_instead_row)
-@@ -2326,6 +2353,9 @@ lreplace:
- 	if (resultRelationDesc->rd_att->constr)
- 		ExecConstraints(resultRelInfo, slot, estate);
- 
-+	/* Discreet W1: store the integer columns this UPDATE sets +10 */
-+	/* Disabled (integer shift off): _PGS_Discreet_W1_ShiftUpdate(resultRelInfo, estate, slot); */
-+
- 	/*
- 	 * replace the heap tuple
- 	 *
-@@ -2521,6 +2551,13 @@ ExecUpdate(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
- 	if (!ExecUpdatePrologue(context, resultRelInfo, tupleid, oldtuple, slot, NULL))
- 		return NULL;
- 
-+	/* Discreet: logger hook, and W1 on the old and new values */
-+	/* Disabled (W1 now runs in ExecModifyTable):
-+	_PGS_LogExecutorTableInfo("ExecUpdate",
-+						 RelationGetRelid(resultRelationDesc),
-+						 RelationGetRelationName(resultRelationDesc));
-+	_PGS_Discreet_W1_Update(resultRelationDesc, slot, tupleid); */
-+
- 	/*
- 	 * If the target tuple was concurrently updated, the trigger code will
- 	 * have done EPQ and updated tupleid, following the update chain.  In this
-@@ -4381,6 +4418,269 @@ ExecPrepareTupleRouting(ModifyTableState *mtstate,
- 	return slot;
- }
- 
-+/* ----------------------------------------------------------------
-+ *	   Write hooks
-+ * ----------------------------------------------------------------
-+ */
-+static void _PGS_Discreet_W1_Insert(Relation rel,
-+                               TupleTableSlot *slot,
-+                               const char *stage)
-+{
-+
-+	TupleDesc tupdesc = slot->tts_tupleDescriptor;
-+	StringInfoData buf;
-+	int i;
-+
-+	
-+
-+	const char *req_id;
-+
-+	initStringInfo(&buf);
-+	req_id = GetConfigOption("discreet.request_id", true, false);
-+	slot_getallattrs(slot);
-+	
-+	
-+
-+	appendStringInfo(&buf,
-+    "[W1] INSERT (%s) | Table: %s (OID: %u) | Request ID: %s",
-+    stage,
-+    RelationGetRelationName(rel),
-+    (unsigned int) RelationGetRelid(rel),
-+    (req_id && req_id[0] != '\0') ? req_id : "none");
-+
-+	for (i = 0; i < tupdesc->natts; i++)
-+	{
-+	Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
-+	bool isnull = slot->tts_isnull[i];
-+
-+	if (isnull)
-+	{
-+	appendStringInfo(&buf, " | %d (%s): NULL", i + 1, NameStr(attr->attname));
-+	}
-+	else
-+	{
-+	Oid typoutput;
-+	bool typisvarlena;
-+	char *val_str;
-+
-+	getTypeOutputInfo(attr->atttypid, &typoutput, &typisvarlena);
-+	val_str = OidOutputFunctionCall(typoutput, slot->tts_values[i]);
-+	appendStringInfo(&buf, " | %d (%s): %s", i + 1, NameStr(attr->attname), val_str ? val_str : "");
-+	}
-+	}
-+
-+	elog(LOG, "%s", buf.data);
-+	pfree(buf.data);
-+
-+}				
-+
-+
-+static void _PGS_Discreet_W1_Update(Relation rel,
-+                               TupleTableSlot *slot,
-+                               ItemPointer tupleid)
-+{
-+
-+	TupleDesc tupdesc = slot->tts_tupleDescriptor;
-+	TupleTableSlot *oldSlot = NULL;
-+	StringInfoData buf;
-+	int i;
-+
-+	const char *req_id;
-+
-+	initStringInfo(&buf);
-+	req_id = GetConfigOption("discreet.request_id", true, false);
-+	slot_getallattrs(slot);
-+
-+	appendStringInfo(&buf,
-+    "[W1] UPDATE | Table: %s (OID: %u) | Request ID: %s",
-+    RelationGetRelationName(rel),
-+    (unsigned int) RelationGetRelid(rel),
-+    (req_id && req_id[0] != '\0') ? req_id : "none");
-+
-+	/* Fetch old row image if possible to compare old and new values */
-+	if (tupleid && ItemPointerIsValid(tupleid))
-+	{
-+	oldSlot = table_slot_create(rel, NULL);
-+	if (!table_tuple_fetch_row_version(rel, tupleid, SnapshotAny, oldSlot))
-+	{
-+	ExecDropSingleTupleTableSlot(oldSlot);
-+	oldSlot = NULL;
-+	}
-+	else
-+	{
-+	slot_getallattrs(oldSlot);
-+	}
-+	}
-+
-+	for (i = 0; i < tupdesc->natts; i++)
-+	{
-+	Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
-+	char *new_val = "NULL";
-+	char *old_val = "NULL";
-+	bool new_null = slot->tts_isnull[i];
-+	bool old_null = (oldSlot != NULL) ? oldSlot->tts_isnull[i] : true;
-+	Oid typoutput;
-+	bool typisvarlena;
-+
-+	getTypeOutputInfo(attr->atttypid, &typoutput, &typisvarlena);
-+
-+	if (!new_null)
-+	new_val = OidOutputFunctionCall(typoutput, slot->tts_values[i]);
-+
-+	if (oldSlot && !old_null)
-+	old_val = OidOutputFunctionCall(typoutput, oldSlot->tts_values[i]);
-+
-+	/* Report changed column(s) */
-+	if (new_null != old_null || (new_val && old_val && strcmp(new_val, old_val) != 0))
-+	{
-+	appendStringInfo(&buf, " | attnum: %d (%s) old_value: %s new_value: %s",
-+			i + 1, NameStr(attr->attname), old_val, new_val);
-+	}
-+	}
-+
-+	if (oldSlot)
-+	ExecDropSingleTupleTableSlot(oldSlot);
-+
-+	elog(LOG, "%s", buf.data);
-+	pfree(buf.data);
-+
-+}
-+
-+
-+/* ----------------------------------------------------------------
-+ *	   Runtime security: catch the rows of the Secure-ERMS tenant,
-+ *	   user account and role / protected-type tables
-+ *
-+ * ExecModifyTable() calls _PGS_RuntimeSecurity_CaptureRow() for each row it
-+ * writes.  The tables are found by name, in any schema that also has a
-+ * user_asset_map table (so other databases with tables of the same names,
-+ * such as the Secure-ERMS test pack's, are left alone):
-+ *
-+ *	INSERT INTO tenants / user_accounts      the tenant / user (by id)
-+ *	UPDATE tenants that sets status          a disabled tenant
-+ *	UPDATE user_accounts that sets login_status or status
-+ *	                                         login (1), logout (0), disabled
-+ *	any write to roles, protected_type_catalog,
-+ *	  role_protected_type_permissions        the matrix changed
-+ *
-+ * Only the row's id is kept here; standard_ExecutorFinish() (execMain.c)
-+ * handles the rows when the statement ends.
-+ * ----------------------------------------------------------------
-+ */
-+static bool
-+_PGS_rsc_is_matrix_table(const char *relname)
-+{
-+	return strcmp(relname, "role_protected_type_permissions") == 0 ||
-+		strcmp(relname, "roles") == 0 ||
-+		strcmp(relname, "protected_type_catalog") == 0;
-+}
-+
-+/* Only schemas set up for runtime security: they have user_asset_map */
-+static bool
-+_PGS_rsc_schema_enabled(Relation rel)
-+{
-+	return OidIsValid(get_relname_relid("user_asset_map",
-+										RelationGetNamespace(rel)));
-+}
-+
-+/* Does this UPDATE set the column? */
-+static bool
-+_PGS_rsc_sets_column(Relation rel, ResultRelInfo *resultRelInfo,
-+					 EState *estate, const char *column)
-+{
-+	AttrNumber	attnum = attnameAttNum(rel, column, false);
-+
-+	return attnum > 0 &&
-+		bms_is_member(attnum - FirstLowInvalidHeapAttributeNumber,
-+					  ExecGetUpdatedCols(resultRelInfo, estate));
-+}
-+
-+/* The bigint id column of a captured row, or false if it has none */
-+static bool
-+_PGS_rsc_row_id(Relation rel, TupleTableSlot *slot, const char *column, int64 *id)
-+{
-+	AttrNumber	attnum = attnameAttNum(rel, column, false);
-+	Datum		value;
-+	bool		isnull;
-+
-+	if (attnum <= 0 || slot == NULL || TupIsNull(slot))
-+		return false;
-+	value = slot_getattr(slot, attnum, &isnull);
-+	if (isnull)
-+		return false;
-+
-+	switch (TupleDescAttr(RelationGetDescr(rel), attnum - 1)->atttypid)
-+	{
-+		case INT8OID:
-+			*id = DatumGetInt64(value);
-+			return true;
-+		case INT4OID:
-+			*id = DatumGetInt32(value);
-+			return true;
-+		default:
-+			return false;
-+	}
-+}
-+
-+/*
-+ * One row written by ExecModifyTable (slot is the new row; NULL for DELETE
-+ * and MERGE).  Rows of any other table return after a name compare.
-+ */
-+static void
-+_PGS_RuntimeSecurity_CaptureRow(ModifyTableState *mtstate,
-+						   ResultRelInfo *resultRelInfo,
-+						   CmdType operation,
-+						   TupleTableSlot *slot)
-+{
-+	Relation	rel = resultRelInfo->ri_RelationDesc;
-+	EState	   *estate = mtstate->ps.state;
-+	const char *relname = RelationGetRelationName(rel);
-+	int64		id = 0;
-+	RscEventKind kind;
-+
-+	if (!IsNormalProcessingMode())
-+		return;
-+
-+	if (_PGS_rsc_is_matrix_table(relname))
-+		kind = RSC_MATRIX_CHANGED;
-+	else if (strcmp(relname, "tenants") == 0 && operation == CMD_INSERT)
-+	{
-+		if (!_PGS_rsc_row_id(rel, slot, "tenant_id", &id))
-+			return;
-+		kind = RSC_TENANT_CREATED;
-+	}
-+	else if (strcmp(relname, "tenants") == 0 && operation == CMD_UPDATE)
-+	{
-+		if (!_PGS_rsc_sets_column(rel, resultRelInfo, estate, "status") ||
-+			!_PGS_rsc_row_id(rel, slot, "tenant_id", &id))
-+			return;
-+		kind = RSC_TENANT_STATUS;
-+	}
-+	else if (strcmp(relname, "user_accounts") == 0 && operation == CMD_INSERT)
-+	{
-+		if (!_PGS_rsc_row_id(rel, slot, "user_id", &id))
-+			return;
-+		kind = RSC_USER_CREATED;
-+	}
-+	else if (strcmp(relname, "user_accounts") == 0 && operation == CMD_UPDATE)
-+	{
-+		/* Login / logout (login_status) or the account state (status) */
-+		if (!_PGS_rsc_sets_column(rel, resultRelInfo, estate, "login_status") &&
-+			!_PGS_rsc_sets_column(rel, resultRelInfo, estate, "status"))
-+			return;
-+		if (!_PGS_rsc_row_id(rel, slot, "user_id", &id))
-+			return;
-+		kind = RSC_USER_STATUS;
-+	}
-+	else
-+		return;
-+
-+	if (!_PGS_rsc_schema_enabled(rel))
-+		return;
-+
-+	_PGS_RuntimeSecurity_AddEvent(kind, estate, rel, id);
-+}
-+
- /* ----------------------------------------------------------------
-  *	   ExecModifyTable
-  *
-@@ -4724,6 +5024,17 @@ ExecModifyTable(PlanState *pstate)
- 				if (unlikely(!resultRelInfo->ri_projectNewInfoValid))
- 					ExecInitInsertProjection(node, resultRelInfo);
- 				slot = ExecGetInsertNewTuple(resultRelInfo, context.planSlot);
-+				/* DISCREET W1: Log the final INSERT values before persistence */
-+				/* Disabled (hooks off):
-+				if (slot != NULL && !TupIsNull(slot))
-+				{
-+					ExecMaterializeSlot(slot);
-+					slot_getallattrs(slot);
-+					_PGS_Discreet_W1_Insert(resultRelInfo->ri_RelationDesc, slot, "INSERT");
-+				}
-+				*/
-+				/* Runtime security: a tenant, user or role-asset row */
-+				_PGS_RuntimeSecurity_CaptureRow(node, resultRelInfo, CMD_INSERT, slot);
- 				slot = ExecInsert(&context, resultRelInfo, slot,
- 								  node->canSetTag, NULL, NULL);
- 				break;
-@@ -4764,6 +5075,19 @@ ExecModifyTable(PlanState *pstate)
- 				slot = ExecGetUpdateNewTuple(resultRelInfo, context.planSlot,
- 											 oldSlot);
- 
-+				/* DISCREET W1: Log the changed UPDATE values before persistence */
-+				/* Disabled (hooks off):
-+				if (slot != NULL && !TupIsNull(slot))
-+				{
-+					ExecMaterializeSlot(slot);
-+					slot_getallattrs(slot);
-+					_PGS_Discreet_W1_Update(resultRelInfo->ri_RelationDesc, slot, tupleid);
-+				}
-+				*/
-+
-+				/* Runtime security: login/logout (user_accounts.login_status), role / protected-type rows */
-+				_PGS_RuntimeSecurity_CaptureRow(node, resultRelInfo, CMD_UPDATE, slot);
-+
- 				/* Now apply the update. */
- 				slot = ExecUpdate(&context, resultRelInfo, tupleid, oldtuple,
- 								  oldSlot, slot, node->canSetTag);
-@@ -4773,11 +5097,15 @@ ExecModifyTable(PlanState *pstate)
- 				break;
- 
- 			case CMD_DELETE:
-+				/* Runtime security: role-asset rows */
-+				_PGS_RuntimeSecurity_CaptureRow(node, resultRelInfo, CMD_DELETE, NULL);
- 				slot = ExecDelete(&context, resultRelInfo, tupleid, oldtuple,
- 								  true, false, node->canSetTag, NULL, NULL, NULL);
- 				break;
- 
- 			case CMD_MERGE:
-+				/* Runtime security: role-asset rows */
-+				_PGS_RuntimeSecurity_CaptureRow(node, resultRelInfo, CMD_MERGE, NULL);
- 				slot = ExecMerge(&context, resultRelInfo, tupleid, oldtuple,
- 								 node->canSetTag);
- 				break;
-diff --git a/src/backend/executor/spi.c b/src/backend/executor/spi.c
-index 196b998dd7f..50724b6237d 100644
---- a/src/backend/executor/spi.c
-+++ b/src/backend/executor/spi.c
-@@ -589,6 +589,17 @@ SPI_inside_nonatomic_context(void)
- 	return true;
- }
- 
-+/*
-+ * Discreet: is the caller inside an SPI connection (a PL function, trigger
-+ * or foreign key check)?  The integer shift in discreet_hooks.c leaves the
-+ * SQL run there on stored values.
-+ */
-+bool
-+_PGS_SPI_is_connected(void)
-+{
-+	return _SPI_current != NULL;
-+}
-+
- 
- /* Parse, plan, and execute a query string */
- int
-diff --git a/src/backend/optimizer/plan/planner.c b/src/backend/optimizer/plan/planner.c
-index edaa42d713a..61e794c4818 100644
---- a/src/backend/optimizer/plan/planner.c
-+++ b/src/backend/optimizer/plan/planner.c
-@@ -63,6 +63,7 @@
- #include "utils/lsyscache.h"
- #include "utils/rel.h"
- #include "utils/selfuncs.h"
-+#include "executor/discreet_hooks.h"
- 
- /* GUC parameters */
- double		cursor_tuple_fraction = DEFAULT_CURSOR_TUPLE_FRACTION;
-@@ -341,6 +342,9 @@ planner(Query *parse, const char *query_string, int cursorOptions,
- {
- 	PlannedStmt *result;
- 
-+	/* Discreet: client queries use original integer values (stored +10) */
-+	/* Disabled (integer shift off): _PGS_Discreet_PlannerRewrite(parse); */
-+
- 	if (planner_hook)
- 		result = (*planner_hook) (parse, query_string, cursorOptions,
- 								  boundParams, es);
-diff --git a/src/include/executor/spi.h b/src/include/executor/spi.h
-index c7a3b7abb26..d22846a5cd4 100644
---- a/src/include/executor/spi.h
-+++ b/src/include/executor/spi.h
-@@ -203,5 +203,6 @@ extern void SPI_rollback_and_chain(void);
- extern void AtEOXact_SPI(bool isCommit);
- extern void AtEOSubXact_SPI(bool isCommit, SubTransactionId mySubid);
- extern bool SPI_inside_nonatomic_context(void);
-+extern bool _PGS_SPI_is_connected(void);	/* Discreet */
- 
- #endif							/* SPI_H */
 diff --git a/src/backend/commands/discreet_metadata.c b/src/backend/commands/discreet_metadata.c
 new file mode 100644
 index 00000000000..70e1f81fc38
@@ -1870,12 +439,46 @@ index 00000000000..70e1f81fc38
 +			break;
 +	}
 +}
+diff --git a/src/backend/commands/meson.build b/src/backend/commands/meson.build
+index d4b224cb5b8..4a4d02dda04 100644
+--- a/src/backend/commands/meson.build
++++ b/src/backend/commands/meson.build
+@@ -18,6 +18,7 @@ backend_sources += files(
+   'dbcommands.c',
+   'define.c',
+   'discard.c',
++  'discreet_metadata.c',
+   'dropcmds.c',
+   'event_trigger.c',
+   'explain.c',
+diff --git a/src/backend/commands/tablecmds.c b/src/backend/commands/tablecmds.c
+index 93ad49e59fd..68ef8bffd32 100644
+--- a/src/backend/commands/tablecmds.c
++++ b/src/backend/commands/tablecmds.c
+@@ -59,6 +59,7 @@
+ #include "catalog/toasting.h"
+ #include "commands/comment.h"
+ #include "commands/defrem.h"
++#include "commands/discreet_metadata.h"
+ #include "commands/event_trigger.h"
+ #include "commands/repack.h"
+ #include "commands/sequence.h"
+@@ -1392,6 +1393,9 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
+ 	 */
+ 	relation_close(rel, NoLock);
+ 
++	/* Discreet metadata: write the table's asset records at commit */
++	_PGS_Discreet_Metadata_Track(relationId);
++
+ 	return address;
+ }
+ 
 diff --git a/src/backend/executor/am_client.cpp b/src/backend/executor/am_client.cpp
 new file mode 100644
-index 00000000000..5ec7b920941
+index 00000000000..ec2c4fcee64
 --- /dev/null
 +++ b/src/backend/executor/am_client.cpp
-@@ -0,0 +1,549 @@
+@@ -0,0 +1,553 @@
 +/*-------------------------------------------------------------------------
 + *
 + * am_client.cpp
@@ -1893,6 +496,7 @@ index 00000000000..5ec7b920941
 + *	path.users = /api/v1/users            POST a user
 + *	path.roles = /api/v1/roles            POST the role-asset matrix
 + *	path.user_assets = /api/v1/users/{username}/assets   GET at login
++ *	path.user_role = /api/v1/users/{username}/role       PUT a changed role
 + *
 + * The real AM (asset-access-service.jar) takes the matrix and new tenants
 + * only from its platform admin, through its admin API.  Setting admin_user
@@ -2319,7 +923,7 @@ index 00000000000..5ec7b920941
 +	{
 +		Config		cfg = _PGS_read_config();
 +		std::string ep = endpoint ? endpoint : "";
-+		std::string method = ep == "user_assets" ? "GET" : "POST";
++		std::string method = ep == "user_assets" ? "GET" : ep == "user_role" ? "PUT" : "POST";
 +		std::string path;
 +		std::string url = _PGS_setting(cfg, "url", "");
 +		std::string api_key;
@@ -2340,7 +944,7 @@ index 00000000000..5ec7b920941
 +		else if (ep == "roles")
 +			path = _PGS_setting(cfg, "path.roles",
 +								admin ? "/api/admin/role-asset-map" : "/api/v1/roles");
-+		else if (ep == "user_assets")
++		else if (ep == "user_assets" || ep == "user_role")
 +		{
 +			size_t		at;
 +
@@ -2356,11 +960,14 @@ index 00000000000..5ec7b920941
 +				snprintf(errbuf, errbuflen, "\"%s\" is not a valid username for AM", user.c_str());
 +				return -1;
 +			}
-+			path = _PGS_setting(cfg, "path.user_assets", "/api/v1/users/{username}/assets");
++			path = ep == "user_role" ?
++				_PGS_setting(cfg, "path.user_role", "/api/v1/users/{username}/role") :
++				_PGS_setting(cfg, "path.user_assets", "/api/v1/users/{username}/assets");
 +			at = path.find("{username}");
 +			if (at != std::string::npos)
 +				path.replace(at, 10, _PGS_url_encode(user));
-+			body = nullptr;
++			if (ep == "user_assets")
++				body = nullptr;
 +		}
 +		else
 +		{
@@ -4020,6 +2627,1764 @@ index 00000000000..e94304c8b99
 +		return;
 +	_PGS_Discreet_RewriteQuery(parse, NIL, true, false);
 +}
+diff --git a/src/backend/executor/execMain.c b/src/backend/executor/execMain.c
+index 2519af9e778..18b50f45d26 100644
+--- a/src/backend/executor/execMain.c
++++ b/src/backend/executor/execMain.c
+@@ -64,6 +64,22 @@
+ #include "utils/partcache.h"
+ #include "utils/rls.h"
+ #include "utils/snapmgr.h"
++/* #include "executor/discreet_hooks.h" -- R1 now lives in this file (see _PGS_Discreet_R1_Intercept) */
++#include "utils/guc.h"
++#include "utils/builtins.h"
++#include "executor/cpp_logger.h"
++#include "catalog/pg_type.h"
++#include "executor/am_client.h"
++#include "executor/spi.h"
++#include "utils/memutils.h"
++#include "executor/runtime_security.h"
++#include "catalog/pg_authid.h"
++#include "common/base64.h"
++#include "utils/datum.h"
++#include <openssl/evp.h>
++
++/* Runtime security: defined at the end of this file */
++static void _PGS_RuntimeSecurity_StatementEnd(EState *estate);
+ 
+ 
+ /* Hooks for plugins to get control in ExecutorStart/Run/Finish/End */
+@@ -344,6 +360,9 @@ standard_ExecutorRun(QueryDesc *queryDesc,
+ 	if (queryDesc->query_instr)
+ 		InstrStart(queryDesc->query_instr);
+ 
++	/* Discreet: logger hook, one line per table in the plan */
++	/* Disabled (replaced by the in-file R1 hook): _PGS_Discreet_LogExecutorRun(queryDesc); */
++
+ 	/*
+ 	 * extract information from the query descriptor and the query feature.
+ 	 */
+@@ -459,6 +478,9 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
+ 	MemoryContextSwitchTo(oldcontext);
+ 
+ 	estate->es_finished = true;
++
++	/* Runtime security: handle the tenant, user and role-asset rows written */
++	_PGS_RuntimeSecurity_StatementEnd(estate);
+ }
+ 
+ /* ----------------------------------------------------------------
+@@ -1702,6 +1724,564 @@ ExecCloseRangeTableRelations(EState *estate)
+ 	}
+ }
+ 
++/* 1. Helper to recursively find scan node types in the plan tree */
++static NodeTag
++_PGS_Discreet_FindScanNodeType(Plan *node)
++{
++	if (node == NULL)
++		return T_Invalid;
++
++	switch (nodeTag(node))
++	{
++		case T_SeqScan:
++		case T_IndexScan:
++		case T_IndexOnlyScan:
++		case T_BitmapHeapScan:
++		case T_BitmapIndexScan:
++		case T_SubqueryScan:
++		case T_FunctionScan:
++		case T_NestLoop:
++		case T_HashJoin:
++		case T_MergeJoin:
++			return nodeTag(node);
++		default:
++			break;
++	}
++
++	if (node->lefttree != NULL)
++	{
++		NodeTag tag = _PGS_Discreet_FindScanNodeType(node->lefttree);
++		if (tag != T_Invalid)
++			return tag;
++	}
++
++	if (node->righttree != NULL)
++	{
++		NodeTag tag = _PGS_Discreet_FindScanNodeType(node->righttree);
++		if (tag != T_Invalid)
++			return tag;
++	}
++
++	return T_Invalid;
++}
++
++/* 2. Helper to map node tags to readable strings */
++static const char *
++_PGS_Discreet_GetScanTypeFromTag(NodeTag tag)
++{
++	switch (tag)
++	{
++		case T_SeqScan:
++			return "Sequential Scan";
++		case T_IndexScan:
++			return "Index Scan";
++		case T_IndexOnlyScan:
++			return "Index-Only Scan";
++		case T_BitmapHeapScan:
++			return "Bitmap Heap Scan";
++		case T_BitmapIndexScan:
++			return "Bitmap Index Scan";
++		case T_SubqueryScan:
++			return "Subquery Scan";
++		case T_NestLoop:
++			return "Nested Loop Join";
++		case T_HashJoin:
++			return "Hash Join";
++		case T_MergeJoin:
++			return "Merge Join";
++		default:
++			return "Projected / Execution Root";
++	}
++}
++
++/* ----------------------------------------------------------------
++ *		ERMS: decrypt the protected columns on read
++ *
++ * am_keys stores each value of a protected column (protected_type_catalog,
++ * A01-A04) as base64(IV || AES-256-CBC ciphertext) under the tenant's key
++ * for its type.  When a result row leaves for the client, a protected value
++ * is sent either as plaintext or as NOT ALLOWED, never as ciphertext:
++ *
++ *	- The reader's role must have can_select on the type in
++ *	  role_protected_type_permissions: the database role erms_hr_manager is
++ *	  the ERMS role HR_MANAGER, and so on.  Any other role has no permission.
++ *	  A superuser is no ERMS role and skips this check only.
++ *	- A key from user_asset_map must open the value, so a user of that tenant
++ *	  with that type must be signed in.  With erms.tenant_id set only that
++ *	  tenant's keys are tried; an ERMS role must have it set.
++ *
++ * A value not encrypted yet (no key was ever pushed for its tenant) needs the
++ * same permission and some key of its type.  A computed value (max(ssn),
++ * ssn::text, UNION) that is still whole ciphertext is treated the same way,
++ * with the protected columns of the tables the query reads.  NULL stays NULL.
++ *
++ * The server log shows the encrypted and the decrypted value, never keys; it
++ * is LOG_SERVER_ONLY, so client_min_messages cannot bring it to the client.
++ * SQL inside the server (SPI, SQL functions) reads the stored ciphertext, so
++ * it can never write NOT ALLOWED back.  COPY table TO (pg_dump) does not use
++ * the executor and keeps the ciphertext, as a backup must.
++ * ----------------------------------------------------------------
++ */
++
++#define ERMS_NOT_ALLOWED "NOT ALLOWED"
++
++/* base64 of 32 or 48 bytes, the form am_keys writes (44 or 64 characters) */
++static bool
++_PGS_Erms_LooksEncrypted(const char *s)
++{
++	size_t		len = strlen(s);
++
++	if (len == 44 && s[43] == '=')
++		len = 43;
++	else if (len != 64)
++		return false;
++	for (size_t i = 0; i < len; i++)
++		if (!isalnum((unsigned char) s[i]) && s[i] != '+' && s[i] != '/')
++			return false;
++	return true;
++}
++
++/* The plaintext, or NULL if this key does not open it (padding, or not text) */
++static char *
++_PGS_Erms_DecryptWith(const char *ct_b64, const char *key_b64)
++{
++	uint8		ct[64];
++	uint8		key[64];
++	uint8		out[64 + 16];
++	int			ctlen;
++	int			keylen;
++	int			n1 = 0;
++	int			n2 = 0;
++	bool		ok;
++	char	   *result = NULL;
++	EVP_CIPHER_CTX *ctx;
++
++	ctlen = pg_b64_decode(ct_b64, (int) strlen(ct_b64), ct, sizeof(ct));
++	keylen = pg_b64_decode(key_b64, (int) strlen(key_b64), key, sizeof(key));
++	if (ctlen < 32 || ctlen % 16 != 0 || keylen != 32)
++	{
++		explicit_bzero(key, sizeof(key));
++		return NULL;
++	}
++	ctx = EVP_CIPHER_CTX_new();
++	ok = ctx != NULL &&
++		EVP_DecryptInit_ex(ctx, EVP_aes_256_cbc(), NULL, key, ct) == 1 &&
++		EVP_DecryptUpdate(ctx, out, &n1, ct + 16, ctlen - 16) == 1 &&
++		EVP_DecryptFinal_ex(ctx, out + n1, &n2) == 1;
++	if (ctx != NULL)
++		EVP_CIPHER_CTX_free(ctx);
++	explicit_bzero(key, sizeof(key));
++	if (ok)
++	{
++		ok = pg_verifymbstr((const char *) out, n1 + n2, true);
++		for (int i = 0; ok && i < n1 + n2; i++)
++			ok = out[i] >= 0x20 && out[i] != 0x7f;
++	}
++	if (ok)
++		result = pnstrdup((const char *) out, n1 + n2);
++	explicit_bzero(out, sizeof(out));
++	return result;
++}
++
++/*
++ * The keys that may open a value of relid.attno (attno 0: of any protected
++ * column of relid) for the current user.  *type_id is set if the column is a
++ * protected one, and *permitted if the user's role may select that type; the
++ * list holds the asset keys (base64) of the permitted types in
++ * user_asset_map, of the erms.tenant_id tenant if it is set.  Read as the
++ * bootstrap superuser, with a safe search_path: the reading role has no
++ * access to user_asset_map.
++ */
++static List *
++_PGS_Erms_KeysFor(Oid relid, AttrNumber attno, char **type_id, bool *permitted)
++{
++	Oid			nsp = get_rel_namespace(relid);
++	char	   *relname = get_rel_name(relid);
++	char	   *attname = attno == 0 ? "" : get_attname(relid, attno, true);
++	const char *reader = superuser() ? "" : GetUserNameFromId(GetUserId(), false);
++	const char *tenant = GetConfigOption("erms.tenant_id", true, false);
++	MemoryContext caller = CurrentMemoryContext;
++	Oid			argtypes[4] = {TEXTOID, TEXTOID, TEXTOID, TEXTOID};
++	Datum		values[4];
++	Oid			save_userid;
++	int			save_sec;
++	int			save_nestlevel;
++	List	   *volatile keys = NIL;
++	char	   *nspname;
++	char	   *sql;
++
++	*type_id = NULL;
++	*permitted = false;
++	if (relname == NULL || attname == NULL ||
++		!OidIsValid(get_relname_relid("user_asset_map", nsp)) ||
++		!OidIsValid(get_relname_relid("protected_type_catalog", nsp)) ||
++		!OidIsValid(get_relname_relid("role_protected_type_permissions", nsp)))
++		return NIL;
++
++	nspname = (char *) quote_identifier(get_namespace_name(nsp));
++	sql = psprintf("SELECT c.type_id, k.asset_key, c.permitted FROM"
++				   " (SELECT t.*, ($4 = '' OR EXISTS (SELECT 1"
++				   "    FROM %s.role_protected_type_permissions p"
++				   "    JOIN %s.roles r ON r.role_id = p.role_id"
++				   "    WHERE p.type_id = t.type_id AND p.can_select"
++				   "    AND 'erms_' || lower(r.role_name) = $4)) AS permitted"
++				   "  FROM %s.protected_type_catalog t) c"
++				   " LEFT JOIN %s.user_asset_map k ON k.type_id = c.type_id"
++				   "  AND k.asset_key IS NOT NULL AND c.permitted"
++				   "  AND (k.tenant_id::text = $3 OR ($3 = '' AND $4 = ''))"
++				   " WHERE c.table_name = $1 AND ($2 = '' OR c.column_name = $2)",
++				   nspname, nspname, nspname, nspname);
++	values[0] = CStringGetTextDatum(relname);
++	values[1] = CStringGetTextDatum(attname);
++	values[2] = CStringGetTextDatum(tenant != NULL ? tenant : "");
++	values[3] = CStringGetTextDatum(reader);
++
++	GetUserIdAndSecContext(&save_userid, &save_sec);
++	SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID,
++						   save_sec | SECURITY_LOCAL_USERID_CHANGE);
++	save_nestlevel = NewGUCNestLevel();
++	RestrictSearchPath();
++	PG_TRY();
++	{
++		SPI_connect();
++		SPI_execute_with_args(sql, 4, argtypes, values, NULL, true, 0);
++		for (uint64 r = 0; r < SPI_processed; r++)
++		{
++			char	   *t = SPI_getvalue(SPI_tuptable->vals[r], SPI_tuptable->tupdesc, 1);
++			char	   *k = SPI_getvalue(SPI_tuptable->vals[r], SPI_tuptable->tupdesc, 2);
++			MemoryContext spicxt = MemoryContextSwitchTo(caller);
++
++			if (*type_id == NULL)
++				*type_id = pstrdup(t);
++			if (SPI_getvalue(SPI_tuptable->vals[r], SPI_tuptable->tupdesc, 3)[0] == 't')
++				*permitted = true;
++			if (k != NULL)
++				keys = lappend(keys, pstrdup(k));
++			MemoryContextSwitchTo(spicxt);
++		}
++		SPI_finish();
++	}
++	PG_FINALLY();
++	{
++		AtEOXact_GUC(false, save_nestlevel);
++		SetUserIdAndSecContext(save_userid, save_sec);
++	}
++	PG_END_TRY();
++	return keys;
++}
++
++/*
++ * Called for each row ExecutePlan sends.  Returns the row to send: slot, or
++ * *out_slot (made on first use) with each protected value replaced by its
++ * plaintext or NOT ALLOWED.  slot itself is never changed: it belongs to the
++ * plan, and nodes such as Unique compare the next row with it.
++ */
++static TupleTableSlot *
++_PGS_Erms_DecryptRow(QueryDesc *queryDesc, TupleTableSlot *slot,
++					 TupleTableSlot **out_slot, uint64 row_num)
++{
++	PlannedStmt *stmt = queryDesc != NULL ? queryDesc->plannedstmt : NULL;
++	TupleDesc	tupdesc = slot->tts_tupleDescriptor;
++	int			natts = tupdesc->natts;
++	MemoryContext oldcxt;
++	Datum	   *values;
++	StringInfoData buf;
++	int			nreplaced = 0;
++	bool		to_function;
++	ListCell   *lc;
++
++	if (stmt == NULL || stmt->planTree == NULL || queryDesc->dest == NULL ||
++		queryDesc->estate == NULL || _PGS_SPI_is_connected())
++		return slot;
++
++	/* Only rows leaving for the client (as in _PGS_Discreet_R1_Unshift) */
++	switch (queryDesc->dest->mydest)
++	{
++		case DestRemote:
++		case DestRemoteExecute:
++		case DestRemoteSimple:
++		case DestCopyOut:
++		case DestTuplestore:
++		case DestSQLFunction:
++			break;
++		default:
++			return slot;
++	}
++
++	/* A SQL function may write its result to a table: never hand it NOT ALLOWED */
++	to_function = queryDesc->dest->mydest == DestSQLFunction;
++
++	oldcxt = MemoryContextSwitchTo(GetPerTupleMemoryContext(queryDesc->estate));
++	slot_getallattrs(slot);
++	values = palloc_array(Datum, natts);
++	memcpy(values, slot->tts_values, sizeof(*values) * natts);
++	initStringInfo(&buf);
++
++	foreach(lc, stmt->planTree->targetlist)
++	{
++		TargetEntry *tle = (TargetEntry *) lfirst(lc);
++		int			i = tle->resno - 1;
++		Form_pg_attribute attr;
++		char	   *stored;
++		char	   *type_id = NULL;
++		char	   *plain = NULL;
++		const char *source;
++		bool		encrypted;
++		bool		permitted = false;
++		List	   *keys = NIL;
++		ListCell   *kc;
++
++		if (tle->resjunk || i < 0 || i >= natts || slot->tts_isnull[i])
++			continue;
++		attr = TupleDescAttr(tupdesc, i);
++		if (attr->atttypid != VARCHAROID && attr->atttypid != TEXTOID)
++			continue;
++		stored = TextDatumGetCString(values[i]);
++		encrypted = _PGS_Erms_LooksEncrypted(stored);
++		if (OidIsValid(tle->resorigtbl) && tle->resorigcol > 0)
++		{
++			source = get_rel_name(tle->resorigtbl);
++			keys = _PGS_Erms_KeysFor(tle->resorigtbl, tle->resorigcol, &type_id, &permitted);
++		}
++		else if (encrypted)
++		{
++			ListCell   *rc;
++
++			/* Computed: any protected column of the tables the query reads */
++			source = "(computed)";
++			foreach(rc, stmt->rtable)
++			{
++				RangeTblEntry *rte = lfirst_node(RangeTblEntry, rc);
++				char	   *t;
++				bool		p;
++
++				if (rte->rtekind != RTE_RELATION)
++					continue;
++				keys = list_concat(keys, _PGS_Erms_KeysFor(rte->relid, 0, &t, &p));
++				if (t != NULL)
++					type_id = t;
++				permitted |= p;
++			}
++		}
++		if (type_id == NULL)
++			continue;			/* not a protected column */
++
++		if (encrypted)
++		{
++			foreach(kc, keys)
++			{
++				plain = _PGS_Erms_DecryptWith(stored, (char *) lfirst(kc));
++				if (plain != NULL)
++					break;
++			}
++		}
++		else if (keys != NIL)
++			plain = stored;		/* not encrypted yet, and the reader may see it */
++		foreach(kc, keys)
++			explicit_bzero(lfirst(kc), strlen((char *) lfirst(kc)));
++
++		if (plain == stored)
++			continue;
++		if (plain != NULL)
++		{
++			appendStringInfo(&buf, " | %s.%s (%s): encrypted %s -> decrypted %s",
++							 source, NameStr(attr->attname),
++							 type_id, stored, plain);
++			values[i] = CStringGetTextDatum(plain);
++			nreplaced++;
++		}
++		else if (!to_function)
++		{
++			appendStringInfo(&buf, " | %s.%s (%s): %s -> " ERMS_NOT_ALLOWED " (%s)",
++							 source, NameStr(attr->attname), type_id,
++							 encrypted ? stored : "not encrypted yet",
++							 permitted ? "no key: no signed-in user of this tenant has this type" :
++							 "the role has no permission to select this type");
++			values[i] = CStringGetTextDatum(ERMS_NOT_ALLOWED);
++			nreplaced++;
++		}
++	}
++
++	MemoryContextSwitchTo(oldcxt);
++	if (nreplaced > 0)
++	{
++		/* The new values live in the per-tuple context, the others in slot */
++		if (*out_slot == NULL)
++			*out_slot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
++		ExecClearTuple(*out_slot);
++		memcpy((*out_slot)->tts_values, values, sizeof(*values) * natts);
++		memcpy((*out_slot)->tts_isnull, slot->tts_isnull, sizeof(bool) * natts);
++		ExecStoreVirtualTuple(*out_slot);
++		slot = *out_slot;
++	}
++	if (buf.len > 0)
++		elog(LOG_SERVER_ONLY, "[ERMS_DECRYPT] READ row %llu%s", (unsigned long long) row_num, buf.data);
++	return slot;
++}
++
++/* 3. Main Interception Function */
++
++static void
++_PGS_Discreet_R1_Intercept(QueryDesc *queryDesc, TupleTableSlot *slot, uint64 row_num)
++{
++    TupleDesc tupdesc = slot->tts_tupleDescriptor;
++    PlannedStmt *stmt = queryDesc != NULL ? queryDesc->plannedstmt : NULL;
++    StringInfoData buf;
++    StringInfoData tables_buf;
++    int i;
++    const char *app_user = NULL;
++    const char *tenant = NULL;
++    const char *req_id = NULL;
++    const char *scan_type = "Unknown Scan";
++
++    initStringInfo(&buf);
++    initStringInfo(&tables_buf);
++
++    /* Determine scan/join type from plan tree traversal */
++    if (stmt != NULL && stmt->planTree != NULL)
++    {
++        NodeTag scan_tag = _PGS_Discreet_FindScanNodeType(stmt->planTree);
++        scan_type = _PGS_Discreet_GetScanTypeFromTag(scan_tag);
++    }
++
++    /* Retrieve application identity and request metadata */
++    app_user = GetConfigOption("discreet.app_user", true, false);
++    tenant = GetConfigOption("discreet.tenant", true, false);
++    req_id = GetConfigOption("discreet.request_id", true, false);
++
++    /* Determine target relation(s) from query plan */
++    if (stmt != NULL && stmt->relationOids != NIL)
++    {
++        ListCell *lc;
++        bool first = true;
++
++        foreach(lc, stmt->relationOids)
++        {
++            Oid relOid = lfirst_oid(lc);
++            char *rname = get_rel_name(relOid);
++
++            if (!first)
++                appendStringInfoString(&tables_buf, ", ");
++
++            appendStringInfo(&tables_buf, "%s (OID: %u)",
++                             rname ? rname : "unknown",
++                             (unsigned int) relOid);
++
++            first = false;
++
++            if (rname != NULL)
++                pfree(rname);
++        }
++    }
++    else
++    {
++        appendStringInfoString(&tables_buf, "(Virtual/Expression)");
++    }
++
++    /* Ensure all slot attributes are available */
++    slot_getallattrs(slot);
++
++    /* Build row-level log header */
++    appendStringInfo(&buf,
++                     "[DISCREET_R1] READ row %llu | Scan Type: %s | Table: %s",
++                     (unsigned long long) row_num,
++                     scan_type,
++                     tables_buf.data);
++
++    /* Log each column's actual value */
++    for (i = 0; i < tupdesc->natts; i++)
++    {
++        Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
++        bool isnull = slot->tts_isnull[i];
++        char *typname = format_type_be(attr->atttypid);
++        char *value_str;
++
++        if (isnull)
++        {
++            value_str = pstrdup("NULL");
++        }
++        else
++        {
++            Oid typoutput;
++            bool typisvarlena;
++
++            getTypeOutputInfo(attr->atttypid, &typoutput, &typisvarlena);
++
++            value_str = OidOutputFunctionCall(
++                typoutput,
++                slot->tts_values[i]
++            );
++        }
++
++        /* Log BEFORE_READ only */
++        if (app_user != NULL && app_user[0] != '\0')
++        {
++            ereport(LOG,
++                    (errmsg("[DISCREET_R1] READ_OP\n"
++                            "table: %s\n"
++                            "attnum: %d\n"
++                            "attribute: %s\n"
++                            "type: %s\n"
++                            "value: %s\n"
++                            "app_user: %s\n"
++                            "tenant: %s\n"
++                            "request_id: %s\n"
++                            "validated: true",
++                            tables_buf.data,
++                            i + 1,
++                            NameStr(attr->attname),
++                            typname,
++                            value_str,
++                            app_user,
++                            tenant ? tenant : "none",
++                            req_id ? req_id : "none")));
++        }
++        else
++        {
++            ereport(LOG,
++                    (errmsg("[DISCREET_R1] READ_OP\n"
++                            "table: %s\n"
++                            "attnum: %d\n"
++                            "attribute: %s\n"
++                            "type: %s\n"
++                            "value: %s\n"
++                            "validated: false",
++                            tables_buf.data,
++                            i + 1,
++                            NameStr(attr->attname),
++                            typname,
++                            value_str)));
++        }
++
++        /* Free allocated strings */
++        if (value_str != NULL)
++            pfree(value_str);
++
++        pfree(typname);
++    }
++
++    /* Append application identity to the row-level log */
++    if (app_user != NULL && app_user[0] != '\0')
++    {
++        appendStringInfo(&buf,
++                         " | app_user: %s | tenant: %s | request_id: %s | validated: true",
++                         app_user,
++                         tenant ? tenant : "none",
++                         req_id ? req_id : "none");
++    }
++    else
++    {
++        appendStringInfoString(&buf, " | validated: false");
++    }
++
++    /* Write row-level log */
++    elog(LOG, "%s", buf.data);
++
++    /* Release buffers */
++    pfree(buf.data);
++    pfree(tables_buf.data);
++}
++
+ /* ----------------------------------------------------------------
+  *		ExecutePlan
+  *
+@@ -1723,6 +2303,7 @@ ExecutePlan(QueryDesc *queryDesc,
+ 	PlanState  *planstate = queryDesc->planstate;
+ 	bool		use_parallel_mode;
+ 	TupleTableSlot *slot;
++	TupleTableSlot *erms_slot = NULL;	/* row with protected values replaced */
+ 	uint64		current_tuple_count;
+ 
+ 	/*
+@@ -1789,6 +2370,22 @@ ExecutePlan(QueryDesc *queryDesc,
+ 		 */
+ 		if (sendTuples)
+ 		{
++			/* Discreet R1: inspect the result row before it is sent, then the C++ logger */
++			/* Disabled (hooks off):
++			if (slot && !TupIsNull(slot))
++			{
++				_PGS_Discreet_R1_Intercept(queryDesc, slot, current_tuple_count + 1);
++				_PGS_myCppFunction((int) (current_tuple_count + 1));
++			}
++			*/
++
++			/* ERMS: protected columns (A01-A04) go out as plaintext or NOT ALLOWED */
++			if (slot && !TupIsNull(slot))
++				slot = _PGS_Erms_DecryptRow(queryDesc, slot, &erms_slot, current_tuple_count + 1);
++
++			/* Discreet R1: return integer columns -10, as the client wrote them */
++			/* Disabled (integer shift off): _PGS_Discreet_R1_Unshift(queryDesc, slot, current_tuple_count + 1); */
++
+ 			/*
+ 			 * If we are not able to send the tuple, we assume the destination
+ 			 * has closed and no more tuples can be sent. If that's the case,
+@@ -1825,6 +2422,9 @@ ExecutePlan(QueryDesc *queryDesc,
+ 
+ 	if (use_parallel_mode)
+ 		ExitParallelMode();
++
++	if (erms_slot != NULL)
++		ExecDropSingleTupleTableSlot(erms_slot);
+ }
+ 
+ 
+@@ -3296,3 +3896,674 @@ EvalPlanQualEnd(EPQState *epqstate)
+ 	epqstate->relsubs_done = NULL;
+ 	epqstate->relsubs_blocked = NULL;
+ }
++
++/* ----------------------------------------------------------------
++ *	   Runtime security: handle the caught rows, send to AM
++ *
++ * The tables are the Secure-ERMS ones (merged/01_schema.sql).
++ * nodeModifyTable.c catches their rows (_PGS_RuntimeSecurity_CaptureRow);
++ * at the end of each statement standard_ExecutorFinish() calls
++ * _PGS_RuntimeSecurity_StatementEnd(), which reads the rows back with SPI
++ * and:
++ *
++ *	INSERT INTO tenants              queues the tenant for AM
++ *	INSERT INTO user_accounts        queues the user for AM (username, role
++ *	                                 from employees -> roles, display name)
++ *	UPDATE ... SET login_status = 1  login, if the account and its tenant
++ *	                                 are ACTIVE: user_asset_map gets a row per
++ *	                                 protected type the role may use
++ *	                                 (role_protected_type_permissions) and
++ *	                                 asset_key = the 32-byte key AM returns
++ *	UPDATE ... SET login_status = 0, or an account that is not ACTIVE
++ *	                                 logout: the user's asset keys are removed
++ *	UPDATE employees SET role_id     queues the user's new role for AM; keys the
++ *	                                 new role does not grant are removed at once
++ *	UPDATE tenants SET status        a DISABLED tenant: every key of its users
++ *	                                 is removed
++ *	role / protected-type tables changed
++ *	                                 queues the whole matrix for AM
++ *
++ * The queue is sent when the transaction commits, so a rolled-back
++ * statement or savepoint sends nothing.  The HTTP calls are in
++ * am_client.cpp.
++ * ----------------------------------------------------------------
++ */
++
++/*
++ * asset_key in user_asset_map: a 32-byte key, base64 (44 characters: 43
++ * and one '='). AM values of any other size are not stored.
++ */
++#define RSC_KEY_BYTES 32
++#define RSC_KEY_PATTERN "^[A-Za-z0-9+/]{43}=$"
++
++/* A row caught in ExecModifyTable, handled at the end of its statement */
++typedef struct RscEvent
++{
++	RscEventKind kind;
++	EState	   *estate;			/* statement that wrote the row */
++	int			nestlevel;		/* (sub)transaction that wrote it */
++	char	   *schema;			/* schema of the table written */
++	int64		id;				/* tenant_id or user_id */
++} RscEvent;
++
++/* A call to AM, made when the transaction commits */
++typedef struct RscSend
++{
++	int			nestlevel;
++	const char *endpoint;		/* "tenants", "users", "user_role" or "roles" */
++	char	   *username;		/* "user_role": in the path; else NULL */
++	int64		tenant_id;		/* picks the API key; 0 = default key */
++	char	   *body;
++} RscSend;
++
++/* Both lists live in TopTransactionContext */
++static List *pending_events = NIL;
++static List *pending_sends = NIL;
++static bool callbacks_registered = false;
++static bool rsc_busy = false;	/* running our own SPI queries */
++
++static void _PGS_rsc_xact_callback(XactEvent event, void *arg);
++static void _PGS_rsc_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
++								 SubTransactionId parentSubid, void *arg);
++
++/*
++ * Called by _PGS_RuntimeSecurity_CaptureRow() (nodeModifyTable.c) for each row of
++ * the tenant, user and role-asset tables: remember it until the end of its
++ * statement.  The events live in TopTransactionContext.
++ */
++void
++_PGS_RuntimeSecurity_AddEvent(RscEventKind kind, EState *estate, Relation rel, int64 id)
++{
++	MemoryContext oldcxt;
++	RscEvent   *ev;
++
++	if (rsc_busy)				/* our own SPI queries */
++		return;
++
++	if (kind == RSC_MATRIX_CHANGED)
++	{
++		ListCell   *lc;
++
++		/* One matrix event per statement is enough */
++		foreach(lc, pending_events)
++		{
++			RscEvent   *e = (RscEvent *) lfirst(lc);
++
++			if (e->kind == RSC_MATRIX_CHANGED && e->estate == estate)
++				return;
++		}
++	}
++
++	if (!callbacks_registered)
++	{
++		RegisterXactCallback(_PGS_rsc_xact_callback, NULL);
++		RegisterSubXactCallback(_PGS_rsc_subxact_callback, NULL);
++		callbacks_registered = true;
++	}
++
++	oldcxt = MemoryContextSwitchTo(TopTransactionContext);
++	ev = palloc(sizeof(RscEvent));
++	ev->kind = kind;
++	ev->estate = estate;
++	ev->nestlevel = GetCurrentTransactionNestLevel();
++	ev->schema = get_namespace_name(RelationGetNamespace(rel));
++	ev->id = id;
++	pending_events = lappend(pending_events, ev);
++	MemoryContextSwitchTo(oldcxt);
++}
++
++/* ---------------------------------------------------------------- SPI */
++
++/* Run a query with $1 = id (bigint) and, if given, $2 = arg (text) */
++static uint64
++_PGS_rsc_exec(const char *sql, int64 id, const char *arg)
++{
++	Oid			types[2] = {INT8OID, TEXTOID};
++	Datum		values[2];
++	int			ret;
++
++	values[0] = Int64GetDatum(id);
++	if (arg != NULL)
++		values[1] = CStringGetTextDatum(arg);
++
++	ret = SPI_execute_with_args(sql, arg != NULL ? 2 : 1, types, values,
++								NULL, false, 0);
++	if (ret < 0)
++		elog(ERROR, "runtime security: query failed (%s): %s",
++			 SPI_result_code_string(ret), sql);
++	return SPI_processed;
++}
++
++/* Column col (1-based) of the first result row, NULL if it is null */
++static char *
++_PGS_rsc_value(int col)
++{
++	return SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, col);
++}
++
++/* Queue a call to AM for commit */
++static void
++_PGS_rsc_queue_send(const char *endpoint, const char *username, int64 tenant_id,
++					const char *body)
++{
++	MemoryContext oldcxt = MemoryContextSwitchTo(TopTransactionContext);
++	RscSend    *s;
++
++	/* The matrix is sent whole, so only its latest version is kept */
++	if (strcmp(endpoint, "roles") == 0)
++	{
++		List	   *keep = NIL;
++		ListCell   *lc;
++
++		foreach(lc, pending_sends)
++		{
++			RscSend    *old = (RscSend *) lfirst(lc);
++
++			if (strcmp(old->endpoint, "roles") != 0)
++				keep = lappend(keep, old);
++		}
++		pending_sends = keep;
++	}
++
++	s = palloc(sizeof(RscSend));
++	s->nestlevel = GetCurrentTransactionNestLevel();
++	s->endpoint = endpoint;
++	s->username = username != NULL ? pstrdup(username) : NULL;
++	s->tenant_id = tenant_id;
++	s->body = pstrdup(body);
++	pending_sends = lappend(pending_sends, s);
++	MemoryContextSwitchTo(oldcxt);
++}
++
++/* ------------------------------------------------------- login / logout */
++
++/*
++ * A protected type the user's role may use: any S/I/U/D permission in
++ * role_protected_type_permissions.  The role is the employee's
++ * (user_accounts -> employees -> role_id).  Format with the schema 4 times.
++ */
++#define RSC_USER_TYPES \
++	"SELECT u.tenant_id, u.user_id, p.type_id FROM %s.user_accounts u" \
++	" JOIN %s.employees e ON e.tenant_id = u.tenant_id" \
++	"  AND e.employee_id = u.employee_id" \
++	" JOIN %s.role_protected_type_permissions p ON p.role_id = e.role_id" \
++	" JOIN %s.protected_type_catalog c ON c.type_id = p.type_id" \
++	" WHERE u.user_id = $1" \
++	" AND (p.can_select OR p.can_insert OR p.can_update OR p.can_delete)"
++
++/*
++ * Login (login_status 1, account and tenant ACTIVE): user_asset_map gets a
++ * row per protected type of the user's role, and asset_key = the value AM
++ * returns for that type.
++ */
++static void
++_PGS_rsc_login(const char *q, int64 user_id, int64 tenant_id, const char *username)
++{
++	char	   *response = NULL;
++	char		errbuf[256];
++	int			status;
++	uint64		n;
++	uint64		bad;
++
++	/* Types the role no longer grants */
++	_PGS_rsc_exec(psprintf("DELETE FROM %s.user_asset_map k "
++					  "WHERE k.user_id = $1 AND k.type_id NOT IN ("
++					  "SELECT t.type_id FROM (" RSC_USER_TYPES ") t)",
++					  q, q, q, q, q), user_id, NULL);
++	/* A row per type of the role */
++	_PGS_rsc_exec(psprintf("INSERT INTO %s.user_asset_map (tenant_id, user_id, type_id) "
++					  RSC_USER_TYPES " ON CONFLICT (user_id, type_id) DO NOTHING",
++					  q, q, q, q, q), user_id, NULL);
++	/* No key from an earlier session survives */
++	_PGS_rsc_exec(psprintf("UPDATE %s.user_asset_map SET asset_key = NULL "
++					  "WHERE user_id = $1 AND asset_key IS NOT NULL", q),
++			 user_id, NULL);
++
++	status = _PGS_AmClient_Call("user_assets", username, tenant_id, NULL,
++						   &response, errbuf, sizeof(errbuf));
++	if (status == 0)
++	{
++		ereport(LOG,
++				(errmsg("runtime security: login of user %lld: AM is not configured (am_client.conf), no asset keys stored",
++						(long long) user_id)));
++		_PGS_AmClient_Free(response);
++		return;
++	}
++	if (status != 200 || response == NULL)
++	{
++		ereport(WARNING,
++				(errmsg("runtime security: login of user %lld: could not get the asset values from AM",
++						(long long) user_id),
++				 status < 0 ? errdetail("%s", errbuf) :
++				 errdetail("AM answered HTTP %d.", status)));
++		_PGS_AmClient_Free(response);
++		return;
++	}
++
++	/* PostgreSQL parses AM's JSON: data.assets[] {name, value} */
++	_PGS_rsc_exec("SELECT 1 WHERE pg_input_is_valid($2, 'jsonb')", user_id, response);
++	if (SPI_processed == 0)
++	{
++		ereport(WARNING,
++				(errmsg("runtime security: login of user %lld: AM's answer is not valid JSON",
++						(long long) user_id)));
++		_PGS_AmClient_Free(response);
++		return;
++	}
++	/* AM names each asset by its protected type id (A01 ...) */
++	n = _PGS_rsc_exec(psprintf("UPDATE %s.user_asset_map k SET asset_key = a.value "
++						  "FROM jsonb_to_recordset("
++						  " CASE WHEN jsonb_typeof($2::jsonb #> '{data,assets}') = 'array'"
++						  " THEN $2::jsonb #> '{data,assets}' ELSE '[]' END)"
++						  " AS a(name text, value text) "
++						  "WHERE k.user_id = $1 AND k.type_id = a.name"
++						  " AND a.value ~ '" RSC_KEY_PATTERN "'",
++						  q), user_id, response);
++	/* Values AM sent that are not a 32-byte key: refused, not truncated */
++	bad = _PGS_rsc_exec("SELECT 1 FROM jsonb_to_recordset("
++						 " CASE WHEN jsonb_typeof($2::jsonb #> '{data,assets}') = 'array'"
++						 " THEN $2::jsonb #> '{data,assets}' ELSE '[]' END)"
++						 " AS a(name text, value text) "
++						 "WHERE a.value IS NOT NULL"
++						 " AND a.value !~ '" RSC_KEY_PATTERN "'", user_id, response);
++	_PGS_AmClient_Free(response);
++	if (bad > 0)
++		ereport(WARNING,
++				(errmsg("runtime security: login of user %lld: %llu asset values from AM are not %d-byte keys, not stored",
++						(long long) user_id, (unsigned long long) bad, RSC_KEY_BYTES)));
++
++	ereport(LOG,
++			(errmsg("runtime security: login of user %lld: %llu asset keys stored",
++					(long long) user_id, (unsigned long long) n)));
++}
++
++/* Logout (login_status 0, or the account is no longer ACTIVE): remove keys */
++static void
++_PGS_rsc_logout(const char *q, int64 user_id)
++{
++	uint64		n;
++
++	n = _PGS_rsc_exec(psprintf("UPDATE %s.user_asset_map SET asset_key = NULL "
++						  "WHERE user_id = $1 AND asset_key IS NOT NULL", q),
++				 user_id, NULL);
++	ereport(LOG,
++			(errmsg("runtime security: logout of user %lld: %llu asset keys removed",
++					(long long) user_id, (unsigned long long) n)));
++}
++
++/* --------------------------------------------------------------- events */
++
++/*
++ * A new tenant in the shape of AM's POST /api/admin/tenants: its slug (the
++ * org code in lower case) and name.  The AM client adds the tenant's first
++ * admin from am_client.conf.
++ */
++static void
++_PGS_rsc_tenant_created(const char *q, int64 tenant_id)
++{
++	if (_PGS_rsc_exec(psprintf("SELECT json_build_object("
++						  "'slug', lower(org_code), 'name', org_name)::text "
++						  "FROM %s.tenants WHERE tenant_id = $1", q),
++				 tenant_id, NULL) == 0)
++		return;					/* not inserted after all (ON CONFLICT) */
++	_PGS_rsc_queue_send("tenants", NULL, tenant_id, _PGS_rsc_value(1));
++}
++
++/* A tenant set to DISABLED: none of its users keeps an asset key */
++static void
++_PGS_rsc_tenant_status(const char *q, int64 tenant_id)
++{
++	uint64		n;
++
++	if (_PGS_rsc_exec(psprintf("SELECT status FROM %s.tenants WHERE tenant_id = $1", q),
++				 tenant_id, NULL) == 0 ||
++		strcmp(_PGS_rsc_value(1), "ACTIVE") == 0)
++		return;
++	n = _PGS_rsc_exec(psprintf("UPDATE %s.user_asset_map SET asset_key = NULL "
++						  "WHERE tenant_id = $1 AND asset_key IS NOT NULL", q),
++				 tenant_id, NULL);
++	ereport(LOG,
++			(errmsg("runtime security: tenant %lld is not ACTIVE: %llu asset keys removed",
++					(long long) tenant_id, (unsigned long long) n)));
++}
++
++/*
++ * A new user in the shape of AM's POST /api/v1/users: username, role (the
++ * role name of the user's employee row, which says what the user may use)
++ * and displayName.
++ *
++ * Users are normally created by the OAuth server (login-server), which keeps
++ * the passwords and registers the user in AM itself; it sets
++ * erms.user_from_oauth = on in its transaction and nothing is sent here.  A
++ * user inserted with plain SQL is sent with the password am_client.conf's
++ * user_password says (random): PostgreSQL never has a user's password.
++ */
++static void
++_PGS_rsc_user_created(const char *q, int64 user_id)
++{
++	int64		tenant_id;
++	const char *from_oauth = GetConfigOption("erms.user_from_oauth", true, false);
++
++	if (from_oauth != NULL && strcmp(from_oauth, "on") == 0)
++		return;
++
++	if (_PGS_rsc_exec(psprintf("SELECT json_build_object("
++						  "'username', u.username, 'role', r.role_name,"
++						  " 'displayName', e.first_name || ' ' || e.last_name)::text,"
++						  " u.tenant_id, u.login_status "
++						  "FROM %s.user_accounts u"
++						  " JOIN %s.employees e ON e.tenant_id = u.tenant_id"
++						  "  AND e.employee_id = u.employee_id"
++						  " LEFT JOIN %s.roles r ON r.role_id = e.role_id "
++						  "WHERE u.user_id = $1", q, q, q),
++				 user_id, NULL) == 0)
++		return;
++	tenant_id = pg_strtoint64(_PGS_rsc_value(2));
++	_PGS_rsc_queue_send("users", NULL, tenant_id, _PGS_rsc_value(1));
++
++	/*
++	 * AM only knows the user after commit, so a user created already logged
++	 * in gets the map rows now and the keys at the next login.
++	 */
++	if (strcmp(_PGS_rsc_value(3), "1") == 0)
++	{
++		_PGS_rsc_exec(psprintf("INSERT INTO %s.user_asset_map (tenant_id, user_id, type_id) "
++						  RSC_USER_TYPES " ON CONFLICT (user_id, type_id) DO NOTHING",
++						  q, q, q, q, q), user_id, NULL);
++		ereport(NOTICE,
++				(errmsg("runtime security: user %lld was created with login_status 1; asset keys are stored at the next login",
++						(long long) user_id)));
++	}
++}
++
++static void
++_PGS_rsc_user_status(const char *q, int64 user_id)
++{
++	bool		logged_in;
++	bool		active;
++	int64		tenant_id;
++	char	   *username;
++
++	if (_PGS_rsc_exec(psprintf("SELECT u.login_status, u.tenant_id, u.username,"
++						  " (u.status = 'ACTIVE' AND t.status = 'ACTIVE')::text "
++						  "FROM %s.user_accounts u"
++						  " JOIN %s.tenants t ON t.tenant_id = u.tenant_id "
++						  "WHERE u.user_id = $1", q, q),
++				 user_id, NULL) == 0)
++		return;
++	logged_in = strcmp(_PGS_rsc_value(1), "1") == 0;
++	tenant_id = pg_strtoint64(_PGS_rsc_value(2));
++	username = _PGS_rsc_value(3);
++	active = strcmp(_PGS_rsc_value(4), "true") == 0;
++
++	if (logged_in && active)
++		_PGS_rsc_login(q, user_id, tenant_id, username);
++	else
++	{
++		if (logged_in)
++			ereport(WARNING,
++					(errmsg("runtime security: user %lld is logged in but the account or its tenant is not ACTIVE; no asset keys",
++							(long long) user_id)));
++		_PGS_rsc_logout(q, user_id);
++	}
++}
++
++/*
++ * An employee's role changed: AM gets the user's new role (PUT
++ * /api/v1/users/{username}/role).  A logged-in user loses the keys of types
++ * the new role does not grant now, not at logout; keys of types it adds come
++ * with the next login.
++ */
++static void
++_PGS_rsc_role_changed(const char *q, int64 employee_id)
++{
++	int64		user_id;
++	uint64		n;
++
++	if (_PGS_rsc_exec(psprintf("SELECT json_build_object('role', r.role_name)::text,"
++						  " u.tenant_id, u.username, u.user_id "
++						  "FROM %s.user_accounts u"
++						  " JOIN %s.employees e ON e.tenant_id = u.tenant_id"
++						  "  AND e.employee_id = u.employee_id"
++						  " JOIN %s.roles r ON r.role_id = e.role_id "
++						  "WHERE e.employee_id = $1", q, q, q),
++				 employee_id, NULL) == 0)
++		return;					/* an employee without a user account */
++	user_id = pg_strtoint64(_PGS_rsc_value(4));
++	_PGS_rsc_queue_send("user_role", _PGS_rsc_value(3),
++						pg_strtoint64(_PGS_rsc_value(2)), _PGS_rsc_value(1));
++
++	n = _PGS_rsc_exec(psprintf("DELETE FROM %s.user_asset_map k "
++						  "WHERE k.user_id = $1 AND k.type_id NOT IN ("
++						  "SELECT t.type_id FROM (" RSC_USER_TYPES ") t)",
++						  q, q, q, q, q), user_id, NULL);
++	ereport(LOG,
++			(errmsg("runtime security: user %lld has a new role: %llu asset types removed",
++					(long long) user_id, (unsigned long long) n)));
++}
++
++/*
++ * The role / protected-type matrix in the shape of AM's role/asset map
++ * (POST /api/admin/role-asset-map): each role name with the protected type
++ * ids (A01 ...) it may use, [] for none.  The S/I/U/D permissions stay in
++ * role_protected_type_permissions; AM is not sent them.
++ */
++static void
++_PGS_rsc_matrix_changed(const char *q)
++{
++	_PGS_rsc_exec(psprintf("SELECT coalesce(json_object_agg(r.role_name,"
++					  "  coalesce((SELECT json_agg(p.type_id ORDER BY p.type_id)"
++					  "    FROM %s.role_protected_type_permissions p"
++					  "    JOIN %s.protected_type_catalog c ON c.type_id = p.type_id"
++					  "    WHERE p.role_id = r.role_id"
++					  "    AND (p.can_select OR p.can_insert OR p.can_update OR p.can_delete)), '[]')"
++					  " ORDER BY r.role_id), '{}')::text "
++					  "FROM %s.roles r",
++					  q, q, q), 0, NULL);
++	_PGS_rsc_queue_send("roles", NULL, 0, _PGS_rsc_value(1));
++}
++
++static void
++_PGS_rsc_process(List *events)
++{
++	ListCell   *lc;
++
++	rsc_busy = true;
++	PG_TRY();
++	{
++		if (SPI_connect() != SPI_OK_CONNECT)
++			elog(ERROR, "runtime security: SPI_connect failed");
++
++		foreach(lc, events)
++		{
++			RscEvent   *ev = (RscEvent *) lfirst(lc);
++			const char *q = quote_identifier(ev->schema);
++
++			switch (ev->kind)
++			{
++				case RSC_TENANT_CREATED:
++					_PGS_rsc_tenant_created(q, ev->id);
++					break;
++				case RSC_USER_CREATED:
++					_PGS_rsc_user_created(q, ev->id);
++					break;
++				case RSC_USER_STATUS:
++					_PGS_rsc_user_status(q, ev->id);
++					break;
++				case RSC_MATRIX_CHANGED:
++					_PGS_rsc_matrix_changed(q);
++					break;
++				case RSC_TENANT_STATUS:
++					_PGS_rsc_tenant_status(q, ev->id);
++					break;
++				case RSC_ROLE_CHANGED:
++					_PGS_rsc_role_changed(q, ev->id);
++					break;
++			}
++		}
++
++		SPI_finish();
++	}
++	PG_FINALLY();
++	{
++		rsc_busy = false;
++	}
++	PG_END_TRY();
++}
++
++/*
++ * Called by standard_ExecutorFinish(): handle the rows this statement
++ * caught.
++ */
++static void
++_PGS_RuntimeSecurity_StatementEnd(EState *estate)
++{
++	List	   *mine = NIL;
++	List	   *rest = NIL;
++	ListCell   *lc;
++	MemoryContext oldcxt;
++
++	if (pending_events == NIL || rsc_busy)
++		return;
++
++	oldcxt = MemoryContextSwitchTo(TopTransactionContext);
++	foreach(lc, pending_events)
++	{
++		RscEvent   *ev = (RscEvent *) lfirst(lc);
++
++		if (ev->estate == estate)
++			mine = lappend(mine, ev);
++		else
++			rest = lappend(rest, ev);
++	}
++	MemoryContextSwitchTo(oldcxt);
++
++	if (mine == NIL)
++		return;
++	pending_events = rest;
++	_PGS_rsc_process(mine);
++}
++
++/* ------------------------------------------------------------- commit */
++
++static void
++_PGS_rsc_send_all(void)
++{
++	ListCell   *lc;
++
++	foreach(lc, pending_sends)
++	{
++		RscSend    *s = (RscSend *) lfirst(lc);
++		char	   *response = NULL;
++		char		errbuf[256];
++		int			status;
++
++		status = _PGS_AmClient_Call(s->endpoint, s->username, s->tenant_id, s->body,
++							   &response, errbuf, sizeof(errbuf));
++		if (status == 0)
++			ereport(LOG,
++					(errmsg("runtime security: AM is not configured (am_client.conf); %s payload written to am_outbox.jsonl",
++							s->endpoint)));
++		else if (status < 0)
++			ereport(WARNING,
++					(errmsg("runtime security: could not send %s to AM: %s",
++							s->endpoint, errbuf)));
++		else if (status >= 200 && status < 300)
++			ereport(LOG,
++					(errmsg("runtime security: sent %s to AM (HTTP %d)",
++							s->endpoint, status)));
++		else
++			ereport(WARNING,
++					(errmsg("runtime security: AM refused %s (HTTP %d): %.300s",
++							s->endpoint, status, response ? response : "")));
++		_PGS_AmClient_Free(response);
++	}
++}
++
++static void
++_PGS_rsc_xact_callback(XactEvent event, void *arg)
++{
++	switch (event)
++	{
++		case XACT_EVENT_PRE_COMMIT:
++			/* Rows whose statement did not reach ExecutorFinish */
++			if (pending_events != NIL)
++			{
++				List	   *events = pending_events;
++
++				pending_events = NIL;
++				_PGS_rsc_process(events);
++			}
++			break;
++		case XACT_EVENT_COMMIT:
++			_PGS_rsc_send_all();
++			pending_events = NIL;
++			pending_sends = NIL;
++			break;
++		case XACT_EVENT_PREPARE:
++			if (pending_sends != NIL)
++				ereport(WARNING,
++						(errmsg("runtime security: nothing is sent to AM for a prepared transaction")));
++			pending_events = NIL;
++			pending_sends = NIL;
++			break;
++		case XACT_EVENT_ABORT:
++		case XACT_EVENT_PARALLEL_ABORT:
++			pending_events = NIL;
++			pending_sends = NIL;
++			rsc_busy = false;
++			break;
++		default:
++			break;
++	}
++}
++
++/*
++ * A rolled-back savepoint forgets what it caught; a released one hands it
++ * to its parent.
++ */
++static void
++_PGS_rsc_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
++					 SubTransactionId parentSubid, void *arg)
++{
++	int			level = GetCurrentTransactionNestLevel();
++	List	   *events = NIL;
++	List	   *sends = NIL;
++	ListCell   *lc;
++	MemoryContext oldcxt;
++
++	if (event != SUBXACT_EVENT_ABORT_SUB && event != SUBXACT_EVENT_COMMIT_SUB)
++		return;
++
++	oldcxt = MemoryContextSwitchTo(TopTransactionContext);
++	foreach(lc, pending_events)
++	{
++		RscEvent   *ev = (RscEvent *) lfirst(lc);
++
++		if (ev->nestlevel < level)
++			events = lappend(events, ev);
++		else if (event == SUBXACT_EVENT_COMMIT_SUB)
++		{
++			ev->nestlevel = level - 1;
++			events = lappend(events, ev);
++		}
++	}
++	foreach(lc, pending_sends)
++	{
++		RscSend    *s = (RscSend *) lfirst(lc);
++
++		if (s->nestlevel < level)
++			sends = lappend(sends, s);
++		else if (event == SUBXACT_EVENT_COMMIT_SUB)
++		{
++			s->nestlevel = level - 1;
++			sends = lappend(sends, s);
++		}
++	}
++	MemoryContextSwitchTo(oldcxt);
++
++	pending_events = events;
++	pending_sends = sends;
++	if (event == SUBXACT_EVENT_ABORT_SUB)
++		rsc_busy = false;
++}
+diff --git a/src/backend/executor/meson.build b/src/backend/executor/meson.build
+index dc45be0b2ce..dd2a1444f6c 100644
+--- a/src/backend/executor/meson.build
++++ b/src/backend/executor/meson.build
+@@ -9,6 +9,10 @@ backend_sources += files(
+   'execGrouping.c',
+   'execIndexing.c',
+   'execJunk.c',
++  'discreet_hooks.c',
++  'cpp_logger.cpp',
++  # runtime_security.c is folded into execMain.c and nodeModifyTable.c
++  'am_client.cpp',
+   'execMain.c',
+   'execParallel.c',
+   'execPartition.c',
+diff --git a/src/backend/executor/nodeModifyTable.c b/src/backend/executor/nodeModifyTable.c
+index 558ceece9bb..45a2ab219fa 100644
+--- a/src/backend/executor/nodeModifyTable.c
++++ b/src/backend/executor/nodeModifyTable.c
+@@ -75,6 +75,13 @@
+ #include "utils/injection_point.h"
+ #include "utils/rel.h"
+ #include "utils/snapmgr.h"
++/* #include "executor/discreet_hooks.h" -- W1 now lives in this file (see Write hooks) */
++#include "utils/guc.h"
++#include "utils/lsyscache.h"
++#include "catalog/pg_type.h"
++#include "access/sysattr.h"
++#include "parser/parse_relation.h"
++#include "executor/runtime_security.h"
+ 
+ 
+ typedef struct MTTargetRelLookup
+@@ -898,6 +905,13 @@ ExecInsert(ModifyTableContext *context,
+ 
+ 	resultRelationDesc = resultRelInfo->ri_RelationDesc;
+ 
++	/* Discreet: logger hook, and W1 on the row as received */
++	/* Disabled (W1 now runs in ExecModifyTable):
++	_PGS_LogExecutorTableInfo("ExecInsert",
++						 RelationGetRelid(resultRelationDesc),
++						 RelationGetRelationName(resultRelationDesc));
++	_PGS_Discreet_W1_Insert(resultRelationDesc, slot, "entry"); */
++
+ 	/*
+ 	 * Open the table's indexes, if we have not done so already, so that we
+ 	 * can add new index entries for the inserted tuple.
+@@ -1118,6 +1132,12 @@ ExecInsert(ModifyTableContext *context,
+ 			  resultRelInfo->ri_TrigDesc->trig_insert_before_row)))
+ 			ExecPartitionCheck(resultRelInfo, slot, estate, true);
+ 
++		/* Discreet W1: store integer columns +10, so "final" logs the shifted row */
++		/* Disabled (integer shift off): _PGS_Discreet_W1_ShiftInsert(mtstate, resultRelInfo, slot); */
++
++		/* Discreet W1: the final row, just before heap and index insertion */
++		/* Disabled (W1 now runs in ExecModifyTable): _PGS_Discreet_W1_Insert(resultRelationDesc, slot, "final"); */
++
+ 		if (onconflict != ONCONFLICT_NONE && resultRelInfo->ri_NumIndices > 0)
+ 		{
+ 			/* Perform a speculative insertion. */
+@@ -1632,6 +1652,13 @@ ExecDelete(ModifyTableContext *context,
+ 							epqreturnslot, tmresult))
+ 		return NULL;
+ 
++	/* Discreet: logger hook, and W1 on the row being deleted */
++	/* Disabled (not in the new W1 hooks):
++	_PGS_LogExecutorTableInfo("ExecDelete",
++						 RelationGetRelid(resultRelationDesc),
++						 RelationGetRelationName(resultRelationDesc));
++	_PGS_Discreet_W1_Delete(resultRelationDesc, tupleid); */
++
+ 	/* INSTEAD OF ROW DELETE Triggers */
+ 	if (resultRelInfo->ri_TrigDesc &&
+ 		resultRelInfo->ri_TrigDesc->trig_delete_instead_row)
+@@ -2326,6 +2353,9 @@ lreplace:
+ 	if (resultRelationDesc->rd_att->constr)
+ 		ExecConstraints(resultRelInfo, slot, estate);
+ 
++	/* Discreet W1: store the integer columns this UPDATE sets +10 */
++	/* Disabled (integer shift off): _PGS_Discreet_W1_ShiftUpdate(resultRelInfo, estate, slot); */
++
+ 	/*
+ 	 * replace the heap tuple
+ 	 *
+@@ -2521,6 +2551,13 @@ ExecUpdate(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
+ 	if (!ExecUpdatePrologue(context, resultRelInfo, tupleid, oldtuple, slot, NULL))
+ 		return NULL;
+ 
++	/* Discreet: logger hook, and W1 on the old and new values */
++	/* Disabled (W1 now runs in ExecModifyTable):
++	_PGS_LogExecutorTableInfo("ExecUpdate",
++						 RelationGetRelid(resultRelationDesc),
++						 RelationGetRelationName(resultRelationDesc));
++	_PGS_Discreet_W1_Update(resultRelationDesc, slot, tupleid); */
++
+ 	/*
+ 	 * If the target tuple was concurrently updated, the trigger code will
+ 	 * have done EPQ and updated tupleid, following the update chain.  In this
+@@ -4381,6 +4418,277 @@ ExecPrepareTupleRouting(ModifyTableState *mtstate,
+ 	return slot;
+ }
+ 
++/* ----------------------------------------------------------------
++ *	   Write hooks
++ * ----------------------------------------------------------------
++ */
++static void _PGS_Discreet_W1_Insert(Relation rel,
++                               TupleTableSlot *slot,
++                               const char *stage)
++{
++
++	TupleDesc tupdesc = slot->tts_tupleDescriptor;
++	StringInfoData buf;
++	int i;
++
++	
++
++	const char *req_id;
++
++	initStringInfo(&buf);
++	req_id = GetConfigOption("discreet.request_id", true, false);
++	slot_getallattrs(slot);
++	
++	
++
++	appendStringInfo(&buf,
++    "[W1] INSERT (%s) | Table: %s (OID: %u) | Request ID: %s",
++    stage,
++    RelationGetRelationName(rel),
++    (unsigned int) RelationGetRelid(rel),
++    (req_id && req_id[0] != '\0') ? req_id : "none");
++
++	for (i = 0; i < tupdesc->natts; i++)
++	{
++	Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
++	bool isnull = slot->tts_isnull[i];
++
++	if (isnull)
++	{
++	appendStringInfo(&buf, " | %d (%s): NULL", i + 1, NameStr(attr->attname));
++	}
++	else
++	{
++	Oid typoutput;
++	bool typisvarlena;
++	char *val_str;
++
++	getTypeOutputInfo(attr->atttypid, &typoutput, &typisvarlena);
++	val_str = OidOutputFunctionCall(typoutput, slot->tts_values[i]);
++	appendStringInfo(&buf, " | %d (%s): %s", i + 1, NameStr(attr->attname), val_str ? val_str : "");
++	}
++	}
++
++	elog(LOG, "%s", buf.data);
++	pfree(buf.data);
++
++}				
++
++
++static void _PGS_Discreet_W1_Update(Relation rel,
++                               TupleTableSlot *slot,
++                               ItemPointer tupleid)
++{
++
++	TupleDesc tupdesc = slot->tts_tupleDescriptor;
++	TupleTableSlot *oldSlot = NULL;
++	StringInfoData buf;
++	int i;
++
++	const char *req_id;
++
++	initStringInfo(&buf);
++	req_id = GetConfigOption("discreet.request_id", true, false);
++	slot_getallattrs(slot);
++
++	appendStringInfo(&buf,
++    "[W1] UPDATE | Table: %s (OID: %u) | Request ID: %s",
++    RelationGetRelationName(rel),
++    (unsigned int) RelationGetRelid(rel),
++    (req_id && req_id[0] != '\0') ? req_id : "none");
++
++	/* Fetch old row image if possible to compare old and new values */
++	if (tupleid && ItemPointerIsValid(tupleid))
++	{
++	oldSlot = table_slot_create(rel, NULL);
++	if (!table_tuple_fetch_row_version(rel, tupleid, SnapshotAny, oldSlot))
++	{
++	ExecDropSingleTupleTableSlot(oldSlot);
++	oldSlot = NULL;
++	}
++	else
++	{
++	slot_getallattrs(oldSlot);
++	}
++	}
++
++	for (i = 0; i < tupdesc->natts; i++)
++	{
++	Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
++	char *new_val = "NULL";
++	char *old_val = "NULL";
++	bool new_null = slot->tts_isnull[i];
++	bool old_null = (oldSlot != NULL) ? oldSlot->tts_isnull[i] : true;
++	Oid typoutput;
++	bool typisvarlena;
++
++	getTypeOutputInfo(attr->atttypid, &typoutput, &typisvarlena);
++
++	if (!new_null)
++	new_val = OidOutputFunctionCall(typoutput, slot->tts_values[i]);
++
++	if (oldSlot && !old_null)
++	old_val = OidOutputFunctionCall(typoutput, oldSlot->tts_values[i]);
++
++	/* Report changed column(s) */
++	if (new_null != old_null || (new_val && old_val && strcmp(new_val, old_val) != 0))
++	{
++	appendStringInfo(&buf, " | attnum: %d (%s) old_value: %s new_value: %s",
++			i + 1, NameStr(attr->attname), old_val, new_val);
++	}
++	}
++
++	if (oldSlot)
++	ExecDropSingleTupleTableSlot(oldSlot);
++
++	elog(LOG, "%s", buf.data);
++	pfree(buf.data);
++
++}
++
++
++/* ----------------------------------------------------------------
++ *	   Runtime security: catch the rows of the Secure-ERMS tenant,
++ *	   user account and role / protected-type tables
++ *
++ * ExecModifyTable() calls _PGS_RuntimeSecurity_CaptureRow() for each row it
++ * writes.  The tables are found by name, in any schema that also has a
++ * user_asset_map table (so other databases with tables of the same names,
++ * such as the Secure-ERMS test pack's, are left alone):
++ *
++ *	INSERT INTO tenants / user_accounts      the tenant / user (by id)
++ *	UPDATE tenants that sets status          a disabled tenant
++ *	UPDATE user_accounts that sets login_status or status
++ *	                                         login (1), logout (0), disabled
++ *	UPDATE employees that sets role_id       the employee's user has a new role
++ *	any write to roles, protected_type_catalog,
++ *	  role_protected_type_permissions        the matrix changed
++ *
++ * Only the row's id is kept here; standard_ExecutorFinish() (execMain.c)
++ * handles the rows when the statement ends.
++ * ----------------------------------------------------------------
++ */
++static bool
++_PGS_rsc_is_matrix_table(const char *relname)
++{
++	return strcmp(relname, "role_protected_type_permissions") == 0 ||
++		strcmp(relname, "roles") == 0 ||
++		strcmp(relname, "protected_type_catalog") == 0;
++}
++
++/* Only schemas set up for runtime security: they have user_asset_map */
++static bool
++_PGS_rsc_schema_enabled(Relation rel)
++{
++	return OidIsValid(get_relname_relid("user_asset_map",
++										RelationGetNamespace(rel)));
++}
++
++/* Does this UPDATE set the column? */
++static bool
++_PGS_rsc_sets_column(Relation rel, ResultRelInfo *resultRelInfo,
++					 EState *estate, const char *column)
++{
++	AttrNumber	attnum = attnameAttNum(rel, column, false);
++
++	return attnum > 0 &&
++		bms_is_member(attnum - FirstLowInvalidHeapAttributeNumber,
++					  ExecGetUpdatedCols(resultRelInfo, estate));
++}
++
++/* The bigint id column of a captured row, or false if it has none */
++static bool
++_PGS_rsc_row_id(Relation rel, TupleTableSlot *slot, const char *column, int64 *id)
++{
++	AttrNumber	attnum = attnameAttNum(rel, column, false);
++	Datum		value;
++	bool		isnull;
++
++	if (attnum <= 0 || slot == NULL || TupIsNull(slot))
++		return false;
++	value = slot_getattr(slot, attnum, &isnull);
++	if (isnull)
++		return false;
++
++	switch (TupleDescAttr(RelationGetDescr(rel), attnum - 1)->atttypid)
++	{
++		case INT8OID:
++			*id = DatumGetInt64(value);
++			return true;
++		case INT4OID:
++			*id = DatumGetInt32(value);
++			return true;
++		default:
++			return false;
++	}
++}
++
++/*
++ * One row written by ExecModifyTable (slot is the new row; NULL for DELETE
++ * and MERGE).  Rows of any other table return after a name compare.
++ */
++static void
++_PGS_RuntimeSecurity_CaptureRow(ModifyTableState *mtstate,
++						   ResultRelInfo *resultRelInfo,
++						   CmdType operation,
++						   TupleTableSlot *slot)
++{
++	Relation	rel = resultRelInfo->ri_RelationDesc;
++	EState	   *estate = mtstate->ps.state;
++	const char *relname = RelationGetRelationName(rel);
++	int64		id = 0;
++	RscEventKind kind;
++
++	if (!IsNormalProcessingMode())
++		return;
++
++	if (_PGS_rsc_is_matrix_table(relname))
++		kind = RSC_MATRIX_CHANGED;
++	else if (strcmp(relname, "tenants") == 0 && operation == CMD_INSERT)
++	{
++		if (!_PGS_rsc_row_id(rel, slot, "tenant_id", &id))
++			return;
++		kind = RSC_TENANT_CREATED;
++	}
++	else if (strcmp(relname, "tenants") == 0 && operation == CMD_UPDATE)
++	{
++		if (!_PGS_rsc_sets_column(rel, resultRelInfo, estate, "status") ||
++			!_PGS_rsc_row_id(rel, slot, "tenant_id", &id))
++			return;
++		kind = RSC_TENANT_STATUS;
++	}
++	else if (strcmp(relname, "user_accounts") == 0 && operation == CMD_INSERT)
++	{
++		if (!_PGS_rsc_row_id(rel, slot, "user_id", &id))
++			return;
++		kind = RSC_USER_CREATED;
++	}
++	else if (strcmp(relname, "user_accounts") == 0 && operation == CMD_UPDATE)
++	{
++		/* Login / logout (login_status) or the account state (status) */
++		if (!_PGS_rsc_sets_column(rel, resultRelInfo, estate, "login_status") &&
++			!_PGS_rsc_sets_column(rel, resultRelInfo, estate, "status"))
++			return;
++		if (!_PGS_rsc_row_id(rel, slot, "user_id", &id))
++			return;
++		kind = RSC_USER_STATUS;
++	}
++	else if (strcmp(relname, "employees") == 0 && operation == CMD_UPDATE)
++	{
++		if (!_PGS_rsc_sets_column(rel, resultRelInfo, estate, "role_id") ||
++			!_PGS_rsc_row_id(rel, slot, "employee_id", &id))
++			return;
++		kind = RSC_ROLE_CHANGED;
++	}
++	else
++		return;
++
++	if (!_PGS_rsc_schema_enabled(rel))
++		return;
++
++	_PGS_RuntimeSecurity_AddEvent(kind, estate, rel, id);
++}
++
+ /* ----------------------------------------------------------------
+  *	   ExecModifyTable
+  *
+@@ -4724,6 +5032,17 @@ ExecModifyTable(PlanState *pstate)
+ 				if (unlikely(!resultRelInfo->ri_projectNewInfoValid))
+ 					ExecInitInsertProjection(node, resultRelInfo);
+ 				slot = ExecGetInsertNewTuple(resultRelInfo, context.planSlot);
++				/* DISCREET W1: Log the final INSERT values before persistence */
++				/* Disabled (hooks off):
++				if (slot != NULL && !TupIsNull(slot))
++				{
++					ExecMaterializeSlot(slot);
++					slot_getallattrs(slot);
++					_PGS_Discreet_W1_Insert(resultRelInfo->ri_RelationDesc, slot, "INSERT");
++				}
++				*/
++				/* Runtime security: a tenant, user or role-asset row */
++				_PGS_RuntimeSecurity_CaptureRow(node, resultRelInfo, CMD_INSERT, slot);
+ 				slot = ExecInsert(&context, resultRelInfo, slot,
+ 								  node->canSetTag, NULL, NULL);
+ 				break;
+@@ -4764,6 +5083,19 @@ ExecModifyTable(PlanState *pstate)
+ 				slot = ExecGetUpdateNewTuple(resultRelInfo, context.planSlot,
+ 											 oldSlot);
+ 
++				/* DISCREET W1: Log the changed UPDATE values before persistence */
++				/* Disabled (hooks off):
++				if (slot != NULL && !TupIsNull(slot))
++				{
++					ExecMaterializeSlot(slot);
++					slot_getallattrs(slot);
++					_PGS_Discreet_W1_Update(resultRelInfo->ri_RelationDesc, slot, tupleid);
++				}
++				*/
++
++				/* Runtime security: login/logout (user_accounts.login_status), role / protected-type rows */
++				_PGS_RuntimeSecurity_CaptureRow(node, resultRelInfo, CMD_UPDATE, slot);
++
+ 				/* Now apply the update. */
+ 				slot = ExecUpdate(&context, resultRelInfo, tupleid, oldtuple,
+ 								  oldSlot, slot, node->canSetTag);
+@@ -4773,11 +5105,15 @@ ExecModifyTable(PlanState *pstate)
+ 				break;
+ 
+ 			case CMD_DELETE:
++				/* Runtime security: role-asset rows */
++				_PGS_RuntimeSecurity_CaptureRow(node, resultRelInfo, CMD_DELETE, NULL);
+ 				slot = ExecDelete(&context, resultRelInfo, tupleid, oldtuple,
+ 								  true, false, node->canSetTag, NULL, NULL, NULL);
+ 				break;
+ 
+ 			case CMD_MERGE:
++				/* Runtime security: role-asset rows */
++				_PGS_RuntimeSecurity_CaptureRow(node, resultRelInfo, CMD_MERGE, NULL);
+ 				slot = ExecMerge(&context, resultRelInfo, tupleid, oldtuple,
+ 								 node->canSetTag);
+ 				break;
 diff --git a/src/backend/executor/runtime_security.c b/src/backend/executor/runtime_security.c
 new file mode 100644
 index 00000000000..6b84154061d
@@ -4689,6 +5054,50 @@ index 00000000000..6b84154061d
 +	if (event == SUBXACT_EVENT_ABORT_SUB)
 +		rsc_busy = false;
 +}
+diff --git a/src/backend/executor/spi.c b/src/backend/executor/spi.c
+index 196b998dd7f..50724b6237d 100644
+--- a/src/backend/executor/spi.c
++++ b/src/backend/executor/spi.c
+@@ -589,6 +589,17 @@ SPI_inside_nonatomic_context(void)
+ 	return true;
+ }
+ 
++/*
++ * Discreet: is the caller inside an SPI connection (a PL function, trigger
++ * or foreign key check)?  The integer shift in discreet_hooks.c leaves the
++ * SQL run there on stored values.
++ */
++bool
++_PGS_SPI_is_connected(void)
++{
++	return _SPI_current != NULL;
++}
++
+ 
+ /* Parse, plan, and execute a query string */
+ int
+diff --git a/src/backend/optimizer/plan/planner.c b/src/backend/optimizer/plan/planner.c
+index edaa42d713a..61e794c4818 100644
+--- a/src/backend/optimizer/plan/planner.c
++++ b/src/backend/optimizer/plan/planner.c
+@@ -63,6 +63,7 @@
+ #include "utils/lsyscache.h"
+ #include "utils/rel.h"
+ #include "utils/selfuncs.h"
++#include "executor/discreet_hooks.h"
+ 
+ /* GUC parameters */
+ double		cursor_tuple_fraction = DEFAULT_CURSOR_TUPLE_FRACTION;
+@@ -341,6 +342,9 @@ planner(Query *parse, const char *query_string, int cursorOptions,
+ {
+ 	PlannedStmt *result;
+ 
++	/* Discreet: client queries use original integer values (stored +10) */
++	/* Disabled (integer shift off): _PGS_Discreet_PlannerRewrite(parse); */
++
+ 	if (planner_hook)
+ 		result = (*planner_hook) (parse, query_string, cursorOptions,
+ 								  boundParams, es);
 diff --git a/src/include/commands/discreet_metadata.h b/src/include/commands/discreet_metadata.h
 new file mode 100644
 index 00000000000..5926024696e
@@ -4719,10 +5128,10 @@ index 00000000000..5926024696e
 +#endif							/* DISCREET_METADATA_H */
 diff --git a/src/include/executor/am_client.h b/src/include/executor/am_client.h
 new file mode 100644
-index 00000000000..52d56333a72
+index 00000000000..8b8ea58841a
 --- /dev/null
 +++ b/src/include/executor/am_client.h
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,51 @@
 +/*-------------------------------------------------------------------------
 + *
 + * am_client.h
@@ -4751,6 +5160,7 @@ index 00000000000..52d56333a72
 + *
 + *	"tenants"      POST  a tenant          (body: {"slug", "name"}; admin API)
 + *	"users"        POST  a user            (body: {"username", "role", "displayName"})
++ *	"user_role"    PUT   a user's new role (username in the path; body: {"role"})
 + *	"roles"        POST  the role-asset matrix ({"ROLE": ["A01", ...]}; admin API)
 + *	"user_assets"  GET   a user's assets and values (username in the path)
 + *
@@ -4859,10 +5269,10 @@ index 00000000000..82c57cfce90
 +#endif							/* DISCREET_HOOKS_H */
 diff --git a/src/include/executor/runtime_security.h b/src/include/executor/runtime_security.h
 new file mode 100644
-index 00000000000..9faf84d0869
+index 00000000000..2e1d1d83a09
 --- /dev/null
 +++ b/src/include/executor/runtime_security.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,44 @@
 +/*-------------------------------------------------------------------------
 + *
 + * runtime_security.h
@@ -4896,6 +5306,7 @@ index 00000000000..9faf84d0869
 +	RSC_MATRIX_CHANGED,			/* any write to roles, protected_type_catalog,
 +								 * role_protected_type_permissions */
 +	RSC_TENANT_STATUS,			/* UPDATE tenants SET status (disabled) */
++	RSC_ROLE_CHANGED,			/* UPDATE employees SET role_id (id = employee_id) */
 +} RscEventKind;
 +
 +/*
@@ -4906,3 +5317,14 @@ index 00000000000..9faf84d0869
 +									 Relation rel, int64 id);
 +
 +#endif							/* RUNTIME_SECURITY_H */
+diff --git a/src/include/executor/spi.h b/src/include/executor/spi.h
+index c7a3b7abb26..d22846a5cd4 100644
+--- a/src/include/executor/spi.h
++++ b/src/include/executor/spi.h
+@@ -203,5 +203,6 @@ extern void SPI_rollback_and_chain(void);
+ extern void AtEOXact_SPI(bool isCommit);
+ extern void AtEOSubXact_SPI(bool isCommit, SubTransactionId mySubid);
+ extern bool SPI_inside_nonatomic_context(void);
++extern bool _PGS_SPI_is_connected(void);	/* Discreet */
+ 
+ #endif							/* SPI_H */

@@ -31,6 +31,7 @@ typedef enum RscEventKind
 	RSC_MATRIX_CHANGED,			/* any write to roles, protected_type_catalog,
 								 * role_protected_type_permissions */
 	RSC_TENANT_STATUS,			/* UPDATE tenants SET status (disabled) */
+	RSC_ROLE_CHANGED,			/* UPDATE employees SET role_id (id = employee_id) */
 } RscEventKind;
 
 /*
